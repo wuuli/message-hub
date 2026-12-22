@@ -1,6 +1,6 @@
 {
   "name": "@wuuli/message-hub",
-  "version": "0.1.4-alpha.1",
+  "version": "0.1.4-alpha.2",
   "description": "Message Hub: local read-only Feishu message hub with CLI, daemon and stdio MCP",
   "repository": {
     "type": "git",
