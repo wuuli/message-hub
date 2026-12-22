@@ -251,7 +251,7 @@ message-hub status
 在 Orca bot 路由上设置 `"orcaChatPerConversation": true` 后，每个飞书会话进入目标 bot 的一个独立 chat，Home 不再接收这些消息。默认关闭，不能与 `orcaChat` 同时配置。
 
 - 话题群按话题区分。普通群按群和回复的根消息区分，没有根消息的点名归入该群自己的 chat。私聊按对方区分。
-- 会话的第一条消息用 `orca orchestration send --chat new --type handoff` 新开 chat，标题为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」。后续消息用 `--chat <ID>` 投到同一个 chat，正文格式与 Home 直投相同，末尾另加一句：这条由 Message Hub 自动投递，不用回复发送方 im-hub。Orca 只有 handoff 和 question 能新开 chat，二者都会请对方回复，而 Message Hub 没有会话接收回复。
+- 会话的第一条消息用 `orca orchestration send --chat new --type handoff` 新开 chat，标题为「群名 · 话题标题或 MR 号」，私聊为「私聊 · 对方姓名」。后续消息用 `--chat <ID>` 投到同一个 chat，正文格式与 Home 直投相同，末尾另加一句：这条由 Message Hub 自动投递，不用回复发送方 message-hub。Orca 只有 handoff 和 question 能新开 chat，二者都会请对方回复，而 Message Hub 没有会话接收回复。
 - 普通群里没有根消息的点名，之后对它的回复（包括话题回复）进同一个 chat，除非这条回复链已经有自己的 chat。
 - 会话与 chat 的对应关系存在实例数据目录的状态库里，重启后沿用。chat 被 Orca 关闭后，下一条消息新开 chat，正文注明接续之前的会话并附话题链接，再更新对应关系。
 - 每次发送前生成 request ID 并写入状态库。回应中断或进程重启后，小桥按同一 request ID 重放核实，不会重复新开 chat。

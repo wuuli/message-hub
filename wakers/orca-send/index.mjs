@@ -143,7 +143,7 @@ function renderCards(events, footer = '') {
 }
 
 // Opening a chat needs a handoff, which invites a reply to the sender; Message Hub has no mailbox to take it.
-export const NO_REPLY_NOTE = '\n\n这条消息由 Message Hub 自动投递。发送方 im-hub 没有会话，收不到回复，' +
+export const NO_REPLY_NOTE = '\n\n这条消息由 Message Hub 自动投递。发送方 message-hub 没有会话，收不到回复，' +
   '请不要回复或 orchestration reply 它。需要回飞书时，按你自己的规则处理。'
 
 function accepted(reply, sessionId, requestId) {
@@ -179,8 +179,7 @@ function handedOff(reply, requestId, expectedChat, delivery) {
 const CHAT_INFO_TTL_MS = 30 * 60_000
 const CHAT_INFO_RETRY_MS = 60_000
 const HOME = 'home'
-// Recipients may already recognise this sender name, so it keeps the pre-rename value.
-export const ORCA_SENDER = 'im-hub'
+export const ORCA_SENDER = 'message-hub'
 
 function createConversationDelivery({ entry, target, readMessages, readComment, readChat, conversations, signal, timeout, invoke,
   sendTimeout, newRequestId, now, log }) {
