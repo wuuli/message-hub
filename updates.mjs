@@ -136,7 +136,14 @@ export async function checkForUpdate({ root, settings, gate, signal, now = Date.
       }
       if (!validVersion(target)) throw new Error('更新源没有可用的版本号')
       if (!newer(target, manifest.version)) {
-        changeRecord(root, (record) => ({ ...record, ...stamp() }))
+        changeRecord(root, (record) => {
+          const failed = record.last?.result === 'failed'
+          const failedFrom = record.last?.from
+          const failureIsCurrentOrOlder = !failed || !validVersion(failedFrom) || !newer(failedFrom, manifest.version)
+          return failureIsCurrentOrOlder ? { ...record, ...stamp(),
+            last: { from: manifest.version, to: manifest.version, result: 'ok' }, alarm: null } :
+            { ...record, ...stamp() }
+        })
         return false
       }
       stage = 'install'
