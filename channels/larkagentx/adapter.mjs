@@ -210,35 +210,60 @@ async function backfill(lark, row, sentAt) {
   return matches.length === 1 ? matches[0].message_id : null
 }
 
+const SAFE_FAILURE_REASONS = new Set(['auth', 'rate', 'breaker', 'mapping', 'rejected', 'identity'])
+
 export function createTransport({ options, lark, signal, now = Date.now, spawnProcess }) {
   const bridge = createBridge(options, { signal, spawnProcess })
   async function send(row) {
-    const target = await requestTarget(row, lark)
+    let target
+    try {
+      target = await requestTarget(row, lark)
+    } catch {
+      signal?.throwIfAborted()
+      return { status: 'failed', reason: 'mapping' }
+    }
     const sentAt = now()
-    const result = await bridge.request('send', { row: {
-      cid: row.cid, text: row.text, in_thread: row.in_thread, target
-    } })
+    let result
+    try {
+      result = await bridge.request('send', { row: {
+        cid: row.cid, text: row.text, in_thread: row.in_thread, target
+      } })
+    } catch (error) {
+      if (error instanceof LarkAgentXError) {
+        if (SAFE_FAILURE_REASONS.has(error.kind)) return { status: 'failed', reason: error.kind }
+        if (error.kind === 'setup') return { status: 'failed', reason: 'rejected' }
+      }
+      return { status: 'unknown' }
+    }
     const messageId = await backfill(lark, row, sentAt).catch(() => null)
-    if (!result?.internal_id || !/^\d+$/.test(String(result.internal_id))) {
+    if (!result?.internal_id || !/^[1-9]\d*$/.test(String(result.internal_id))) {
       return { status: 'unknown' }
     }
     return { status: 'sent', internalId: String(result.internal_id), messageId }
   }
   async function recall(row) {
-    if (!/^\d+$/.test(String(row.internal_id ?? ''))) return { status: 'failed' }
-    const result = await bridge.request('recall', { internal_id: String(row.internal_id), cid: row.cid })
-    return result?.status === 'recalled' ? { status: 'recalled' } : { status: 'unknown' }
+    if (!/^[1-9]\d*$/.test(String(row.internal_id ?? ''))) return { status: 'failed' }
+    try {
+      const result = await bridge.request('recall', { internal_id: String(row.internal_id), cid: row.cid })
+      return result?.status === 'recalled' ? { status: 'recalled' } : { status: 'unknown' }
+    } catch (error) {
+      if (error instanceof LarkAgentXError && (SAFE_FAILURE_REASONS.has(error.kind) || error.kind === 'setup')) {
+        return { status: 'failed' }
+      }
+      return { status: 'unknown' }
+    }
   }
   return { send, recall }
 }
 
-export function createDoctor({ options, signal }) {
-  const bridge = createBridge(options, { signal })
+export function createDoctor({ options, signal, spawnProcess }) {
   return async () => {
     try {
+      const bridge = createBridge(options, { signal, spawnProcess })
       const result = await bridge.request('status')
-      return [{ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: result?.version === '2.1.0' || result?.ready === true,
-        severity: 'warning', next: '本机 Python 桥接可调用。' }]
+      const ready = result?.ready === true
+      return [{ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: ready,
+        severity: 'warning', next: ready ? '本机 Python 桥接和登录凭据已就绪。' : '本机 Python 桥接可调用，但登录凭据未就绪，请检查隔离 home。' }]
     } catch {
       return [{ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: false,
         severity: 'warning', next: '请检查 Python、bridge 脚本和隔离 home。' }]

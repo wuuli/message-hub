@@ -10,7 +10,7 @@ export const transports = {
 }
 
 export async function doctor(options) {
-  return createDoctor({ ...(options.options ?? {}), signal: options.signal })()
+  return createDoctor({ options: options.options, signal: options.signal, spawnProcess: options.spawnProcess })()
 }
 
 export async function start({ options, signal, notify }) {

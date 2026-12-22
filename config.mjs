@@ -39,7 +39,8 @@ function configurePlugins(plugins = []) {
     const { name, enabled = false, options = {} } = entry ?? {}
     const keys = name === 'web' ? ['receive', 'send'] : ['receive', 'send', 'python', 'bridge', 'home', 'timeoutMs']
     const validBridge = name === 'web' ||
-      (typeof options.python === 'string' && typeof options.bridge === 'string' && typeof options.home === 'string' &&
+      (typeof options.python === 'string' && Boolean(options.python.trim()) &&
+       typeof options.bridge === 'string' && typeof options.home === 'string' &&
        isAbsolute(options.bridge) && isAbsolute(options.home) &&
        (options.timeoutMs === undefined || (Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0)))
     if (!['web', 'larkagentx'].includes(name) || typeof enabled !== 'boolean' || !options || typeof options !== 'object' ||
@@ -82,7 +83,8 @@ function configureSend(input = {}) {
 }
 
 export function sendingEnabled(config) {
-  return config.send.enabled && config.plugins.some(({ enabled, options }) => enabled && options.send)
+  return config.send.enabled && config.plugins.some(({ name, enabled, options }) =>
+    name === config.send.transport && enabled && options.send)
 }
 
 export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {

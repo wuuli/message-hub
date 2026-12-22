@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 import { test } from 'node:test'
-import { createBridge, createTransport, LarkAgentXError, requestTarget } from './larkagentx/adapter.mjs'
-import { configure } from '../config.mjs'
+import { checkChannels } from './channels.mjs'
+import { createBridge, createTransport, LarkAgentXError, requestTarget } from './channels/larkagentx/adapter.mjs'
+import { configure, sendingEnabled } from './config.mjs'
+import { createOrcaHistory } from './orca-history.mjs'
 
-const options = { python: 'python.exe', bridge: 'C:\\verify\\bridge.py', home: 'C:\\verify\\home' }
+const options = { python: 'python', bridge: resolve('verify', 'bridge.py'), home: resolve('verify', 'home') }
 
 function stubBridgeSpawn(requests, result = { internal_id: '42' }) {
   return function spawnProcess(_command, _args, _spawnOptions) {
@@ -19,11 +22,29 @@ function stubBridgeSpawn(requests, result = { internal_id: '42' }) {
   }
 }
 
-test('configuration selects one local LarkAgentX plugin and transport', () => {
+function stubBridgeError(reason, code = 0) {
+  return function spawnProcess() {
+    const listeners = new Map()
+    const stdout = { on(_event, fn) { listeners.set('stdout', fn) } }
+    const stderr = { on() {} }
+    const stdin = { end() {
+      listeners.get('stdout')?.(Buffer.from(JSON.stringify({ ok: false, reason })))
+      listeners.get('close')?.(code)
+    } }
+    return { stdout, stderr, stdin, on(event, fn) { listeners.set(event, fn) }, kill() {} }
+  }
+}
+
+test('configuration selects one local LarkAgentX plugin and requires matching transport', () => {
   const configured = configure({ plugins: [{ name: 'larkagentx', enabled: true, options: { send: true, ...options } }],
     send: { enabled: true, transport: 'larkagentx' } })
   assert.equal(configured.plugins[0].name, 'larkagentx')
   assert.equal(configured.send.transport, 'larkagentx')
+  assert.equal(sendingEnabled(configured), true)
+
+  const mismatched = configure({ plugins: [{ name: 'larkagentx', enabled: true, options: { send: true, ...options } }],
+    send: { enabled: true, transport: 'web' } })
+  assert.equal(sendingEnabled(mismatched), false)
 })
 
 test('LarkAgentX bridge uses one redacted JSON request and classifies failures', async () => {
@@ -46,7 +67,7 @@ test('LarkAgentX bridge uses one redacted JSON request and classifies failures',
           listeners.set(event, fn)
           if (event === 'error') listeners.set('error', fn)
         },
-        kill() {},
+        kill() {}
       }
     }
   })
@@ -59,6 +80,36 @@ test('LarkAgentX bridge uses one redacted JSON request and classifies failures',
   assert.equal(child.env.LARKX_HOME, options.home)
   assert.equal(child.env.PYTHONUTF8, '1')
   assert.equal(child.env.PYTHONIOENCODING, 'utf-8')
+})
+
+test('LarkAgentX plugin doctor passes options through checkChannels and requires ready credentials', async () => {
+  const plugins = configure({
+    plugins: [{ name: 'larkagentx', enabled: true, options: { receive: false, send: true, ...options } }]
+  }).plugins
+  const requests = []
+  const readyChecks = await checkChannels(plugins, {
+    signal: new AbortController().signal,
+    spawnProcess: stubBridgeSpawn(requests, { version: '2.1.0', ready: true })
+  })
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].op, 'status')
+  assert.deepEqual(readyChecks.map(({ id, ok }) => ({ id, ok })), [
+    { id: 'larkagentx_plugin', ok: true },
+    { id: 'larkagentx_bridge', ok: true }
+  ])
+
+  const unreadyChecks = await checkChannels(plugins, {
+    signal: new AbortController().signal,
+    spawnProcess: stubBridgeSpawn([], { version: '2.1.0', ready: false })
+  })
+  assert.equal(unreadyChecks.find(({ id }) => id === 'larkagentx_bridge')?.ok, false)
+
+  const failedChecks = await checkChannels(plugins, {
+    signal: new AbortController().signal,
+    spawnProcess: stubBridgeError('auth')
+  })
+  assert.equal(failedChecks.find(({ id }) => id === 'larkagentx_bridge')?.ok, false)
+  assert.doesNotMatch(JSON.stringify(failedChecks), /bridge\.py|verify/i)
 })
 
 test('LarkAgentX transport sends sender evidence without credentials or message bodies', async () => {
@@ -94,6 +145,28 @@ test('LarkAgentX transport sends sender evidence without credentials or message 
   assert.equal(requests[0].row.target.mentions[0].is_bot, true)
   assert.deepEqual(requests[0].row.target.mentions[0].evidence, { kind: 'sender', position: 6, time: 1699999999000 })
   assert.doesNotMatch(JSON.stringify(requests[0]), /cookie|token|credentials/i)
+})
+
+test('LarkAgentX transport maps definite bridge failures to failed and uncertain failures to unknown', async () => {
+  const lark = {
+    async chatInfo() { return { name: 'fixture-group' } },
+    async latestMetadata() { return { message_position: '7', create_time: '1700000000000' } },
+    async readContext() { return [] },
+    async messageMetadata() { return { message_id: 'om_parent', chat_id: 'oc_fixture', message_position: '7', create_time: '1700000000000' } }
+  }
+  const row = { cid: 'cid_fail', text: '', in_thread: true, chat_id: 'oc_fixture',
+    parent_id: 'om_parent', thread_id: 'omt_fixture', owner_id: 'ou_owner', bots: [] }
+  for (const reason of ['mapping', 'auth', 'rate', 'rejected']) {
+    const transport = createTransport({ options, lark, spawnProcess: stubBridgeError(reason) })
+    assert.deepEqual(await transport.send(row), { status: 'failed', reason })
+  }
+  for (const reason of ['network', 'protocol']) {
+    const transport = createTransport({ options, lark, spawnProcess: stubBridgeError(reason) })
+    assert.deepEqual(await transport.send(row), { status: 'unknown' })
+  }
+  const brokenLark = { ...lark, async chatInfo() { throw new Error('lookup failed') } }
+  const preSend = createTransport({ options, lark: brokenLark, spawnProcess: stubBridgeSpawn([]) })
+  assert.deepEqual(await preSend.send(row), { status: 'failed', reason: 'mapping' })
 })
 
 test('requestTarget falls back to positive-position mention evidence across parent and chat context', async () => {
@@ -182,6 +255,16 @@ test('backfill matches mention-only empty-text messages via body.content within 
     bots: [{ id: 'ou_helper', name: 'Helper' }]
   })
   assert.deepEqual(result, { status: 'sent', internalId: '42', messageId: 'om_exact' })
+})
+
+test('Orca history recognizes larkagentx channel notices', async () => {
+  const now = () => 1_000_000
+  const payload = { type: 'channel_degraded', channel: 'larkagentx', reason: 'unsupported', time: new Date(now()).toISOString() }
+  const event = { source: 'webhook', event: 'call', text: JSON.stringify(payload) }
+  const history = createOrcaHistory({ signal: new AbortController().signal, log() {}, now, invoke: async () => ({
+    stdout: JSON.stringify({ ok: true, result: { runs: [{ automationId: 'test', createdAt: now(), event }], nextCursor: null } })
+  }) })
+  assert.ok((await history('test', now())).received.has(`channel_degraded-larkagentx-${now()}`))
 })
 
 test('bridge errors expose only a stable category', () => {

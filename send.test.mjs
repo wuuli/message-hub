@@ -324,7 +324,7 @@ test('read-only member lookup requests the bot bucket and rejects truncation', a
 test('audit rows record the configured transport name instead of hardcoding web', async (t) => {
   const f = fixture(t)
   f.config.plugins = [{ name: 'larkagentx', enabled: true, options: {
-    send: true, python: 'python.exe', bridge: 'C:\\verify\\bridge.py', home: 'C:\\verify\\home'
+    send: true, python: 'python', bridge: join(f.root, 'bridge.py'), home: join(f.root, 'home')
   } }]
   f.config.send.transport = 'larkagentx'
   f.save()
