@@ -36,7 +36,7 @@ function eventIds(event) {
   if (payload?.type === 'login_expired' && Number.isFinite(Date.parse(payload.time))) {
     return { ids: [`login_expired:${payload.time}`], complete: true }
   }
-  if (CHANNEL_EVENTS.includes(payload?.type) && payload.channel === 'web' && Number.isFinite(Date.parse(payload.time))) {
+  if (CHANNEL_EVENTS.includes(payload?.type) && ['web', 'larkagentx'].includes(payload.channel) && Number.isFinite(Date.parse(payload.time))) {
     return { ids: [channelNoticeId(payload)], complete: true }
   }
   const ids = payload?.message_ids ?? payload?.messages?.map?.((message) => message?.message_id) ??

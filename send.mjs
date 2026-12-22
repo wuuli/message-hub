@@ -156,9 +156,11 @@ async function copyOwner(row, config, signal) {
   return (await createWebhook(route.webhookUrl, signal, fetch, Date.now, config.postTimeoutMs)(payload)).ok
 }
 
-async function webTransport(config, context) {
+async function configuredTransport(config, context) {
   const { active } = await loadChannels(config.plugins)
-  return active[0]?.plugin.transports?.web({ ...context, options: active[0].options, enabled: config.send.enabled })
+  const selected = active.find(({ name }) => name === config.send.transport)
+  return selected?.plugin.transports?.[config.send.transport]({ ...context, options: selected.options,
+    enabled: config.send.enabled })
 }
 
 function checkedResult(result) {
@@ -207,9 +209,10 @@ async function deliver(store, row, client, now, copy, config, signal) {
 }
 
 export async function executeSend(args, { root, signal, larkClient, orcaClient, now = Date.now,
-  confirm = confirmOwner, transport = webTransport, copy = copyOwner, input = process.stdin, mcp = false }) {
+  confirm = confirmOwner, transport = configuredTransport, copy = copyOwner, input = process.stdin, mcp = false }) {
   const config = readConfig(root)
   const policy = config.send
+  if (args.transport && args.transport !== policy.transport) throw new InputError('命令传输与配置不一致。')
   if (args.command === 'send' && (!sendingEnabled(config) || (mcp && (policy.trigger !== 'bots' || args.action || args.stdin)))) {
     throw new InputError('请检查网页插件、发送开关和触发档位。')
   }
@@ -226,6 +229,7 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     const lark = larkClient(config, signal)
     const recall = args.action === 'recall'
     async function prepare(row) {
+      if (row?.transport && row.transport !== policy.transport) throw new InputError('命令传输与配置不一致。')
       const client = await transport(config, { root, signal, state, lark, now })
       if (typeof client?.[recall ? 'recall' : 'send'] !== 'function') throw new InputError('网页传输暂不可用。')
       await verifyIdentity(state, lark, row)
@@ -270,7 +274,7 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     const users = await resolveUsers(lark, target.chatId, args.users)
     const client = botLimit && await prepare({ owner_id: identity.ownerId, app_id: identity.appId })
     const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, users, text,
-      trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
+      transport: policy.transport, trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
     if (!claimed) return existing(row, fingerprint)
     return await deliver(store, claimed, client, now, copy, config, signal)
   } finally {

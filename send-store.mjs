@@ -57,10 +57,10 @@ export function createSendStore(db, transaction, present) {
     const id = randomUUID()
     db.prepare(`INSERT INTO sends (send_id, request_key, fingerprint, actor, trigger, transport, owner_id, app_id,
       chat_id, parent_id, thread_id, in_thread, bots, users, text, text_hash, status, created_at)
-      VALUES (?, ?, ?, ?, ?, 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
       ON CONFLICT(request_key) DO NOTHING`).run(id, request.key, request.fingerprint, request.actor, request.trigger,
-      request.ownerId, request.appId, request.chatId, request.parentId, request.threadId, Number(request.inThread),
-      JSON.stringify(request.bots), JSON.stringify(request.users), request.text, request.textHash, now)
+      request.transport ?? 'web', request.ownerId, request.appId, request.chatId, request.parentId, request.threadId,
+      Number(request.inThread), JSON.stringify(request.bots), JSON.stringify(request.users), request.text, request.textHash, now)
     return id
   }
 

@@ -320,3 +320,27 @@ test('read-only member lookup requests the bot bucket and rejects truncation', a
   data.truncations = ['bot']
   await assert.rejects(lark.chatBots('oc_first'), /完整/)
 })
+
+test('audit rows record the configured transport name instead of hardcoding web', async (t) => {
+  const f = fixture(t)
+  f.config.plugins = [{ name: 'larkagentx', enabled: true, options: {
+    send: true, python: 'python', bridge: join(f.root, 'bridge.py'), home: join(f.root, 'home')
+  } }]
+  f.config.send.transport = 'larkagentx'
+  f.save()
+  const sent = await f.run(['send', '--reply-to', 'om_first', '--in-thread', '--mention-bot', 'helper',
+    '--transport', 'larkagentx', '--request-key', 'lx-explicit'])
+  assert.equal(sent.status, 'sent')
+  assert.equal(sent.transport, 'larkagentx')
+  assert.equal(f.sent[0].transport, 'larkagentx')
+  const detail = await f.run(['sends', 'show', sent.send_id])
+  assert.equal(detail.transport, 'larkagentx')
+  const list = await f.run(['sends', '--limit', '5'])
+  assert.equal(list[0].transport, 'larkagentx')
+  f.advance(5000)
+  const inferred = await f.run(['send', '--reply-to', 'om_second', '--in-thread', '--mention-bot', 'helper',
+    '--request-key', 'lx-default'])
+  assert.equal(inferred.status, 'sent')
+  assert.equal(inferred.transport, 'larkagentx')
+  await assert.rejects(f.run(reply('lx-mismatch')), /传输/)
+})

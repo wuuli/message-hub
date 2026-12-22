@@ -34,13 +34,20 @@ function readConfigFile(path, label, optional = false) {
 }
 
 function configurePlugins(plugins = []) {
-  if (!Array.isArray(plugins) || plugins.length > 1) throw new InputError('plugins 仅支持一个内置 web 插件。')
+  if (!Array.isArray(plugins) || plugins.length > 1) throw new InputError('plugins 仅支持一个内置网页通道插件。')
   return plugins.map((entry) => {
     const { name, enabled = false, options = {} } = entry ?? {}
-    if (name !== 'web' || typeof enabled !== 'boolean' || !options || typeof options !== 'object' ||
-        Array.isArray(options) || Object.keys(entry).some((key) => !['name', 'enabled', 'options'].includes(key)) ||
-        Object.entries(options).some(([key, value]) => !['receive', 'send'].includes(key) || typeof value !== 'boolean')) {
-      throw new InputError('web 插件需要布尔值 enabled、options.receive 和 options.send。')
+    const keys = name === 'web' ? ['receive', 'send'] : ['receive', 'send', 'python', 'bridge', 'home', 'timeoutMs']
+    const validBridge = name === 'web' ||
+      (typeof options.python === 'string' && Boolean(options.python.trim()) &&
+       typeof options.bridge === 'string' && typeof options.home === 'string' &&
+       isAbsolute(options.bridge) && isAbsolute(options.home) &&
+       (options.timeoutMs === undefined || (Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0)))
+    if (!['web', 'larkagentx'].includes(name) || typeof enabled !== 'boolean' || !options || typeof options !== 'object' ||
+        Array.isArray(options) || !validBridge || Object.keys(entry).some((key) => !['name', 'enabled', 'options'].includes(key)) ||
+        Object.entries(options).some(([key, value]) => !keys.includes(key) ||
+          (['receive', 'send'].includes(key) && typeof value !== 'boolean'))) {
+      throw new InputError('网页插件需要布尔值 enabled、options.receive 和 options.send。')
     }
     return { name, enabled, options: { receive: false, send: false, ...options } }
   })
@@ -55,7 +62,7 @@ function configureSend(input = {}) {
   if (!record(input) || Object.keys(input).some((key) => !keys.includes(key))) throw new InputError('send 配置无效。')
   const { enabled = false, trigger = 'owner', transport = 'web', bots = [], limits = {},
     keepTextDays = 90, notifyRoute = 'default' } = input
-  if (typeof enabled !== 'boolean' || !['owner', 'bots'].includes(trigger) || transport !== 'web' ||
+  if (typeof enabled !== 'boolean' || !['owner', 'bots'].includes(trigger) || !['web', 'larkagentx'].includes(transport) ||
       !Array.isArray(bots) || !isRouteName(notifyRoute) || keepTextDays !== 90 || !record(limits) ||
       Object.entries(limits).some(([key, value]) => !Object.hasOwn(defaultLimits, key) || !positive(value))) {
     throw new InputError('请检查发送开关、触发档位、传输、抄送路由和限额。')
@@ -76,7 +83,8 @@ function configureSend(input = {}) {
 }
 
 export function sendingEnabled(config) {
-  return config.send.enabled && config.plugins.some(({ enabled, options }) => enabled && options.send)
+  return config.send.enabled && config.plugins.some(({ name, enabled, options }) =>
+    name === config.send.transport && enabled && options.send)
 }
 
 export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {

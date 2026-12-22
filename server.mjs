@@ -34,7 +34,7 @@ const sendTool = {
       in_thread: { type: 'boolean' }, text: { ...string, maxLength: 4000 },
       mention_bot: { type: 'array', minItems: 1, maxItems: 20, items: string },
       mention_user: { type: 'array', minItems: 1, maxItems: 20, items: string, description: '提及真人需要本人逐条确认。' },
-      transport: { ...string, enum: ['web'] }
+      transport: { ...string, enum: ['web', 'larkagentx'] }
     }
   }
 }

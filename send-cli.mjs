@@ -6,7 +6,7 @@ import { isAutomationId } from './routes.mjs'
 
 export const sendUsage = `
   node cli.mjs send (--reply-to 父消息编号 [--in-thread] | --chat 群编号) [--mention-bot 机器人名称或编号]... [--mention-user 成员编号]...
-    [--text 正文 | --text-file -] [--transport web] --request-key 唯一键
+    [--text 正文 | --text-file -] [--transport web|larkagentx] --request-key 唯一键
   node cli.mjs send confirm <发送编号> | send recall <发送编号>
   node cli.mjs sends [--limit 条数] | sends show <发送编号>`
 
@@ -48,11 +48,12 @@ export function parseSendArgs(argv) {
   const inThread = flags.has('--in-thread')
   const key = flags.get('--request-key')
   const stdin = flags.has('--text-file')
+  const transport = flags.get('--transport') ?? null
   if ((parentId ? !isMessageId(parentId) || chatId : !isChatId(chatId) || inThread) ||
-      !key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key) || (flags.get('--transport') ?? 'web') !== 'web' ||
+      !key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key) || (transport && !['web', 'larkagentx'].includes(transport)) ||
       (stdin && (flags.get('--text-file') !== '-' || flags.has('--text'))) ||
       (!stdin && !flags.has('--text') && !mentions.length && !users.length)) invalid()
-  return { command, parentId, chatId, key, inThread, mentions, users, stdin, text: flags.get('--text') ?? '' }
+  return { command, parentId, chatId, key, inThread, mentions, users, stdin, transport, text: flags.get('--text') ?? '' }
 }
 
 export async function readSendText(input, maxChars) {
