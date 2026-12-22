@@ -48,9 +48,9 @@ export function parseSendArgs(argv) {
   const inThread = flags.has('--in-thread')
   const key = flags.get('--request-key')
   const stdin = flags.has('--text-file')
-  const transport = flags.get('--transport') ?? 'web'
+  const transport = flags.get('--transport') ?? null
   if ((parentId ? !isMessageId(parentId) || chatId : !isChatId(chatId) || inThread) ||
-      !key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key) || !['web', 'larkagentx'].includes(transport) ||
+      !key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key) || (transport && !['web', 'larkagentx'].includes(transport)) ||
       (stdin && (flags.get('--text-file') !== '-' || flags.has('--text'))) ||
       (!stdin && !flags.has('--text') && !mentions.length && !users.length)) invalid()
   return { command, parentId, chatId, key, inThread, mentions, users, stdin, transport, text: flags.get('--text') ?? '' }

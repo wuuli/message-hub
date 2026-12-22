@@ -35,7 +35,8 @@ export function createBridge(options, { signal, spawnProcess = spawn } = {}) {
     requestSignal?.throwIfAborted()
     return await new Promise((resolve, reject) => {
       const child = spawnProcess(config.python, [config.bridge], {
-        env: { ...process.env, LARKX_HOME: config.home, LARKX_NO_DOTENV: '1', PYTHONUNBUFFERED: '1' },
+        env: { ...process.env, LARKX_HOME: config.home, LARKX_NO_DOTENV: '1', PYTHONUNBUFFERED: '1',
+          PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
       })
       let settled = false
@@ -90,28 +91,112 @@ export function createBridge(options, { signal, spawnProcess = spawn } = {}) {
   return { request, config }
 }
 
-function officialEvidence(messages, id) {
-  const item = (messages ?? []).find((message) => message?.sender?.id === id && !message.deleted)
-  if (!item) return undefined
-  const position = Number(item.message_position)
-  const time = Number(item.create_time)
-  if (!Number.isSafeInteger(position) || !Number.isSafeInteger(time)) return undefined
+function validPosition(message) {
+  const position = Number(message?.message_position)
+  const time = Number(message?.create_time)
+  if (!Number.isSafeInteger(position) || position <= 0 || !Number.isSafeInteger(time) || time <= 0) return undefined
   return { position, time }
 }
 
-async function requestTarget(row, lark) {
+function matchesMemberMention(message, member, allowNameMention) {
+  return Array.isArray(message?.mentions) && message.mentions.some((entry) =>
+    entry && (entry.id === member.id || (allowNameMention && member.name && entry.name === member.name)))
+}
+
+function officialEvidence(messages, member, { allowNameMention = true } = {}) {
+  const eligible = (messages ?? []).filter((message) => message && !message.deleted && validPosition(message))
+  const sent = eligible.find((message) => message?.sender?.id === member.id)
+  if (sent) return { kind: 'sender', ...validPosition(sent) }
+  const textMention = eligible.find((message) =>
+    (!message.msg_type || message.msg_type === 'text') && matchesMemberMention(message, member, allowNameMention))
+  if (textMention) return { kind: 'mention', ...validPosition(textMention) }
+  const anyMention = eligible.find((message) => matchesMemberMention(message, member, allowNameMention))
+  if (anyMention) return { kind: 'mention', ...validPosition(anyMention) }
+  return undefined
+}
+
+export async function requestTarget(row, lark) {
   const chat = await lark.chatInfo(row.chat_id)
   const latest = await lark.latestMetadata(row.chat_id)
-  const messages = await lark.readContext(row.thread_id ?? row.chat_id, 50)
   const parent = row.parent_id ? await lark.messageMetadata(row.parent_id) : undefined
+  const chatMessages = await lark.readContext(row.chat_id, 50)
+  const threadMessages = row.thread_id && row.thread_id !== row.chat_id
+    ? await lark.readContext(row.thread_id, 50)
+    : []
+  const candidates = [
+    ...(parent ? [parent] : []),
+    ...(chatMessages ?? []),
+    ...(threadMessages ?? [])
+  ].filter((message) => !message?.chat_id || message.chat_id === row.chat_id)
   return {
-    chat: { open_id: row.chat_id, name: chat.name, latest: {
-      position: Number(latest?.message_position), time: Number(latest?.create_time)
-    } },
-    parent: parent ? { open_id: row.parent_id, position: Number(parent.message_position), time: Number(parent.create_time),
-      root_id: parent.root_id ?? '', thread_id: parent.thread_id ?? '' } : null,
-    mentions: row.bots.map((bot) => ({ open_id: bot.id, name: bot.name, evidence: officialEvidence(messages, bot.id) }))
+    chat: {
+      open_id: row.chat_id,
+      name: chat.name,
+      latest: {
+        position: Number(latest?.message_position),
+        time: Number(latest?.create_time)
+      }
+    },
+    parent: parent ? {
+      open_id: row.parent_id,
+      position: Number(parent.message_position),
+      time: Number(parent.create_time),
+      root_id: parent.root_id ?? '',
+      thread_id: parent.thread_id ?? ''
+    } : null,
+    mentions: [
+      ...(row.bots ?? []).map((bot) => ({
+        open_id: bot.id,
+        name: bot.name,
+        is_bot: true,
+        evidence: officialEvidence(candidates, bot, { allowNameMention: true })
+      })),
+      ...(row.users ?? []).map((user) => ({
+        open_id: user.id,
+        name: user.name,
+        is_bot: false,
+        evidence: officialEvidence(candidates, user, { allowNameMention: false })
+      }))
+    ]
   }
+}
+
+function messageText(message) {
+  const raw = message?.body?.content ?? message?.content
+  if (typeof raw !== 'string') return null
+  try {
+    const parsed = JSON.parse(raw)
+    return typeof parsed?.text === 'string' ? parsed.text : raw
+  } catch {
+    return raw
+  }
+}
+
+function mentionsMatch(message, bots = [], users = []) {
+  const actual = Array.isArray(message?.mentions) ? message.mentions : []
+  const botsOk = bots.every((bot) => actual.some((m) => m && (m.id === bot.id || (bot.name && m.name === bot.name))))
+  const usersOk = users.every((user) => actual.some((m) => m && m.id === user.id))
+  return botsOk && usersOk
+}
+
+function bodyMatches(message, row) {
+  const text = messageText(message)
+  if (typeof text !== 'string') return false
+  const bots = row.bots ?? []
+  const users = row.users ?? []
+  if (!row.text) {
+    if (!bots.length && !users.length) return false
+    if (!mentionsMatch(message, bots, users)) return false
+    let remaining = text
+    for (const mention of message.mentions ?? []) {
+      if (typeof mention?.key === 'string' && mention.key) remaining = remaining.replace(mention.key, '')
+    }
+    return remaining.trim() === ''
+  }
+  if (Array.isArray(message.mentions) && (bots.length || users.length) && !mentionsMatch(message, bots, users)) {
+    return false
+  }
+  return text.includes(row.text)
 }
 
 async function backfill(lark, row, sentAt) {
@@ -120,8 +205,8 @@ async function backfill(lark, row, sentAt) {
     message.chat_id === row.chat_id && message.sender?.id === row.owner_id &&
     (!row.parent_id || message.parent_id === row.parent_id) &&
     (!row.thread_id || message.thread_id === row.thread_id) &&
-    Number(message.create_time) >= sentAt && Number(message.create_time) <= sentAt + 120_000 &&
-    typeof message.content === 'string' && message.content.includes(row.text))
+    Number(message.create_time) >= sentAt - 5000 && Number(message.create_time) <= sentAt + 120_000 &&
+    bodyMatches(message, row))
   return matches.length === 1 ? matches[0].message_id : null
 }
 

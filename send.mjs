@@ -229,6 +229,7 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     const lark = larkClient(config, signal)
     const recall = args.action === 'recall'
     async function prepare(row) {
+      if (row?.transport && row.transport !== policy.transport) throw new InputError('命令传输与配置不一致。')
       const client = await transport(config, { root, signal, state, lark, now })
       if (typeof client?.[recall ? 'recall' : 'send'] !== 'function') throw new InputError('网页传输暂不可用。')
       await verifyIdentity(state, lark, row)
@@ -273,7 +274,7 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
     const users = await resolveUsers(lark, target.chatId, args.users)
     const client = botLimit && await prepare({ owner_id: identity.ownerId, app_id: identity.appId })
     const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, users, text,
-      trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
+      transport: policy.transport, trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
     if (!claimed) return existing(row, fingerprint)
     return await deliver(store, claimed, client, now, copy, config, signal)
   } finally {
