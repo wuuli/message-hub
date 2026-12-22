@@ -2,7 +2,10 @@ import timers from 'node:timers/promises'
 import { isChatId } from './lark.mjs'
 import { CHANNEL_EVENTS } from './routes.mjs'
 
-const builtins = new Map([['web', () => import('./channels/web/index.mjs')]])
+const builtins = new Map([
+  ['web', () => import('./channels/web/index.mjs')],
+  ['larkagentx', () => import('./channels/larkagentx/index.mjs')]
+])
 const reasons = new Set(['auth', 'protocol', 'network', 'rate', 'breaker', 'identity', 'unsupported'])
 
 export async function loadChannels(plugins, registry = builtins) {

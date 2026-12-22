@@ -156,9 +156,11 @@ async function copyOwner(row, config, signal) {
   return (await createWebhook(route.webhookUrl, signal, fetch, Date.now, config.postTimeoutMs)(payload)).ok
 }
 
-async function webTransport(config, context) {
+async function configuredTransport(config, context) {
   const { active } = await loadChannels(config.plugins)
-  return active[0]?.plugin.transports?.web({ ...context, options: active[0].options, enabled: config.send.enabled })
+  const selected = active.find(({ name }) => name === config.send.transport)
+  return selected?.plugin.transports?.[config.send.transport]({ ...context, options: selected.options,
+    enabled: config.send.enabled })
 }
 
 function checkedResult(result) {
@@ -207,9 +209,10 @@ async function deliver(store, row, client, now, copy, config, signal) {
 }
 
 export async function executeSend(args, { root, signal, larkClient, orcaClient, now = Date.now,
-  confirm = confirmOwner, transport = webTransport, copy = copyOwner, input = process.stdin, mcp = false }) {
+  confirm = confirmOwner, transport = configuredTransport, copy = copyOwner, input = process.stdin, mcp = false }) {
   const config = readConfig(root)
   const policy = config.send
+  if (args.transport && args.transport !== policy.transport) throw new InputError('命令传输与配置不一致。')
   if (args.command === 'send' && (!sendingEnabled(config) || (mcp && (policy.trigger !== 'bots' || args.action || args.stdin)))) {
     throw new InputError('请检查网页插件、发送开关和触发档位。')
   }
