@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { notificationEvent } from './message.mjs'
-import { createOrcaDelivery, checkOrcaTarget, ORCA_SENDER } from './orca-delivery.mjs'
+import { createOrcaDelivery, checkOrcaTarget, NO_REPLY_NOTE, ORCA_SENDER } from './orca-delivery.mjs'
 import { configureRoutes } from './routes.mjs'
 import { COMMENT_EVENT_KEY, commentMessage } from './sources/lark-bot/comments.mjs'
 import { cardMessage } from './sources/lark-bot/cards.mjs'
@@ -148,7 +148,9 @@ test('mentions, topic follow-ups, direct messages and doc comments all hand off 
   }
   assert.equal(orca.sends.length, 4)
   for (const send of orca.sends) {
-    assert.deepEqual([send.to, send.chat, send.type, send.from], [bot, inbox, 'handoff', ORCA_SENDER])
+    assert.deepEqual([send.to, send.chat, send.type, send.from], [bot, inbox, 'handoff', 'message-hub'])
+    assert.equal(send.from, ORCA_SENDER)
+    assert.ok(send.body.endsWith(NO_REPLY_NOTE))
   }
   assert.deepEqual(orca.sends.map(({ subject }) => subject),
     ['Review Group · MR !42', 'Review Group · MR !42', '私聊 · Bob', 'Design doc · 文档评论'])

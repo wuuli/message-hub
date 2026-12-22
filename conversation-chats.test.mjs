@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createChecker } from './bridge.mjs'
 import { hubMessage } from './message.mjs'
-import { createOrcaDelivery, checkOrcaTarget, ORCA_SENDER, orcaSendWaker } from './orca-delivery.mjs'
+import { createOrcaDelivery, checkOrcaTarget, NO_REPLY_NOTE, ORCA_SENDER, orcaSendWaker } from './orca-delivery.mjs'
 import { configureRoutes } from './routes.mjs'
 import { openState } from './state.mjs'
 import { chatSubject, continuationNote, conversationKey, titleMessageId, topicLabel } from './wakers/orca-send/conversations.mjs'
@@ -213,7 +213,11 @@ test('each Feishu conversation gets its own Orca chat and later messages reuse i
   assert.equal(orca.sends[0].chat, 'new')
   assert.equal(orca.sends[0].to, target.bot)
   assert.equal(orca.sends[0].type, 'handoff')
-  assert.equal(orca.sends[0].from, ORCA_SENDER)
+  assert.equal(ORCA_SENDER, 'message-hub')
+  assert.equal(orca.sends[0].from, 'message-hub')
+  assert.match(NO_REPLY_NOTE, /发送方 message-hub 没有会话/)
+  assert.doesNotMatch(NO_REPLY_NOTE, /im-hub/)
+  assert.ok(orca.sends[0].body.endsWith(NO_REPLY_NOTE))
   assert.equal(orca.sends[0].full, true)
   assert.equal(orca.sends[0].subject, 'Review Group · MR !42')
   assert.match(orca.sends[0].body, /发送人 Alice\n时间 2026-12-13T08:00:00.000Z\n原消息链接 https:\/\/applink.feishu.cn\/.*om_a1/)
