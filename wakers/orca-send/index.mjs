@@ -1,4 +1,5 @@
 import { readOrca, OrcaReadError } from '../orca-read.mjs'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { deliveryResult, notificationEvent } from '../../message.mjs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -38,24 +39,38 @@ async function openChats(entry, bot, options, invoke) {
   return result.chats.filter((row) => row && !row.closed && isAutomationId(row.id))
 }
 
-async function resolveSession(entry, { bot, chat }, options, invoke) {
-  const matches = (await openChats(entry, bot, options, invoke)).filter((row) => chat ? row.id === chat : row.home === true)
+function retryableTargetRead(error) {
+  return error instanceof OrcaReadError && /runtime_timeout|runtime_unavailable|operation_unknown|等待 \d+ 毫秒后超时/.test(error.message)
+}
+
+async function openChatsWithRetry(entry, bot, options, invoke) {
+  try {
+    return await openChats(entry, bot, options, invoke)
+  } catch (error) {
+    if (!retryableTargetRead(error)) throw error
+    await sleep(100, undefined, { signal: options.signal })
+    return openChats(entry, bot, options, invoke)
+  }
+}
+
+async function resolveSession(entry, { bot, chat }, options, invoke, readChats = openChats) {
+  const matches = (await readChats(entry, bot, options, invoke)).filter((row) => chat ? row.id === chat : row.home === true)
   return matches.length === 1 ? matches[0].id : undefined
 }
 
 export async function checkOrcaTarget(entry, target, signal, invoke = execute) {
   try {
     if (target.perConversation) {
-      await openChats(entry, target.bot, localOptions(signal, 10_000), invoke)
+      await openChatsWithRetry(entry, target.bot, localOptions(signal, 10_000), invoke)
       return
     }
     if (target.inbox) {
-      const rows = await openChats(entry, target.bot, localOptions(signal, 10_000), invoke)
+      const rows = await openChatsWithRetry(entry, target.bot, localOptions(signal, 10_000), invoke)
       if (rows.some(({ id }) => id.toLowerCase() === target.inbox)) return
       return rows.filter(({ home }) => home === true).length === 1 ? '固定收件 Orca 会话不可用，投递将改投 Home 会话。' :
         '固定收件 Orca 会话不可用，也无法确定目标 Orca bot 当前唯一的 Home 会话。'
     }
-    if (!await resolveSession(entry, target, localOptions(signal, 10_000), invoke)) {
+    if (!await resolveSession(entry, target, localOptions(signal, 10_000), invoke, openChatsWithRetry)) {
       return target.chat ? '目标 Orca 会话不可用。' : '无法确定目标 Orca bot 当前唯一的 Home 会话。'
     }
   } catch (error) {

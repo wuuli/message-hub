@@ -103,6 +103,39 @@ test('an update right after publishing ignores package metadata cached before th
   assert.deepEqual(logs, [`更新已安装：${manifest.version} → ${target}，即将切换。`])
 })
 
+test('a successful current check clears an obsolete failed update record', async (t) => {
+  const root = temp(t)
+  const registryRoot = join(root, 'registry')
+  mkdirSync(registryRoot)
+  writeFileSync(join(registryRoot, 'dist-tags.json'), JSON.stringify({ latest: manifest.version, next: manifest.version }))
+  writeFileSync(join(root, 'installation.json'), JSON.stringify({
+    channel: 'beta', checkedAt: 0,
+    last: { result: 'failed', reason: 'registry', from: '0.1.2-beta.0' }
+  }))
+
+  assert.equal(await checkForUpdate({ root, settings: { enabled: true, channel: 'next', registry: registryRoot },
+    gate: deliveryGate(), signal }), false)
+  assert.deepEqual(updateRecord(root).last, { from: manifest.version, to: manifest.version, result: 'ok' })
+  assert.equal(updateRecord(root).alarm, null)
+})
+
+test('a current update failure remains until a later successful check', async (t) => {
+  const root = temp(t)
+  const registryRoot = join(root, 'registry')
+  mkdirSync(registryRoot)
+  const settings = { enabled: true, channel: 'next', registry: registryRoot }
+
+  assert.equal(await checkForUpdate({ root, settings, gate: deliveryGate(), signal }), false)
+  assert.equal(updateRecord(root).last.result, 'failed')
+  assert.equal(updateRecord(root).last.reason, 'registry')
+
+  writeFileSync(join(registryRoot, 'dist-tags.json'), JSON.stringify({ latest: manifest.version, next: manifest.version }))
+  const record = updateRecord(root)
+  writeFileSync(join(root, 'installation.json'), JSON.stringify({ ...record, checkedAt: 0 }))
+  assert.equal(await checkForUpdate({ root, settings, gate: deliveryGate(), signal }), false)
+  assert.deepEqual(updateRecord(root).last, { from: manifest.version, to: manifest.version, result: 'ok' })
+})
+
 test('a failed install logs npm\'s error without registry addresses', async (t) => {
   const root = temp(t)
   const server = createServer((request, response) => {

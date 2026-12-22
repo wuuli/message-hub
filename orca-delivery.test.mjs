@@ -199,3 +199,38 @@ test('Orca lookup diagnostics distinguish executable and runtime errors without 
     assert.doesNotMatch(diagnostic, /private/)
   }
 })
+
+test('doctor retries one transient Orca chats timeout and succeeds', async () => {
+  let calls = 0
+  const invoke = async () => {
+    calls += 1
+    if (calls === 1) throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM', code: null, stdout: '' })
+    return { stdout: JSON.stringify({ ok: true, result: { chats: [{ id: chatId, home: true }] } }) }
+  }
+  assert.equal(await checkOrcaTarget('fixture', target, signal, invoke), undefined)
+  assert.equal(calls, 2)
+})
+
+test('doctor reports a repeated Orca chats timeout after one retry', async () => {
+  let calls = 0
+  const invoke = async () => {
+    calls += 1
+    throw Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM', code: null, stdout: '' })
+  }
+  const diagnostic = await checkOrcaTarget('fixture', target, signal, invoke)
+  assert.match(diagnostic, /10000.*超时|超时.*10000/)
+  assert.equal(calls, 2)
+})
+
+test('doctor does not retry a deterministic Orca invalid_argument error', async () => {
+  let calls = 0
+  const invoke = async () => {
+    calls += 1
+    throw Object.assign(new Error('private detail'), {
+      code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument' } })
+    })
+  }
+  const diagnostic = await checkOrcaTarget('fixture', target, signal, invoke)
+  assert.match(diagnostic, /invalid_argument/)
+  assert.equal(calls, 1)
+})
