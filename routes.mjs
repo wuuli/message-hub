@@ -36,13 +36,14 @@ export function configureRoutes(config, override) {
     names.set(name, (names.get(name) ?? 0) + 1)
   }
   return entries.map((entry, index) => {
-    const { name, types, chats, automationId, orcaBot, orcaChat, includeOwnWatchedMessages,
+    const { name, types, chats, excludeChats, automationId, orcaBot, orcaChat, includeOwnWatchedMessages,
       orcaChatPerConversation, orcaInboxChat } = entry ?? {}
     const orca = orcaBot !== undefined || orcaChat !== undefined || includeOwnWatchedMessages !== undefined ||
       orcaChatPerConversation !== undefined || orcaInboxChat !== undefined
     const validName = isRouteName(name)
     const validTypes = types === undefined || (Array.isArray(types) && types.every((type) => EVENT_TYPES.includes(type)))
     const validChats = chats === undefined || (Array.isArray(chats) && chats.every(isChatId))
+    const validExcludeChats = excludeChats === undefined || (Array.isArray(excludeChats) && excludeChats.every(isChatId))
     const address = name === 'default' && override !== undefined ? override : entry?.webhookUrl
     const webhookUrl = orca ? undefined : parseWebhook(address)
     const canVerify = address === entry?.webhookUrl || webhookUrl?.href === parseWebhook(entry?.webhookUrl)?.href
@@ -51,6 +52,7 @@ export function configureRoutes(config, override) {
     else if (names.get(name) > 1) error = 'name 重复。'
     else if (!validTypes) error = 'types 必须是由已知事件类型组成的数组。'
     else if (!validChats) error = 'chats 必须是由飞书群聊编号组成的数组。'
+    else if (!validExcludeChats) error = 'excludeChats 必须是由飞书群聊编号组成的数组。'
     else if (orca) {
       if (!isOrcaBot(orcaBot)) error = 'orcaBot 必须是 bot:<名称或 ID>。'
       else if (orcaChat !== undefined && !isAutomationId(orcaChat)) error = 'orcaChat 必须是 Orca 会话的 UUID。'
@@ -79,7 +81,8 @@ export function configureRoutes(config, override) {
         includeOwnWatchedMessages: includeOwnWatchedMessages === true }),
       ...(!orca && canVerify && isAutomationId(automationId) && { automationId: automationId.toLowerCase() }),
       types: validTypes ? types && [...new Set(types)] : null,
-      chats: validChats ? chats && [...new Set(chats)] : null
+      chats: validChats ? chats && [...new Set(chats)] : null,
+      excludeChats: validExcludeChats ? excludeChats && [...new Set(excludeChats)] : null
     }
   }).filter((route) => route.webhookUrl || route.orca || route.error)
 }
@@ -90,5 +93,6 @@ export function matchesRoute(route, event) {
   const { ownWatched } = event
   return (!route.types || route.types.includes(type)) &&
     (chatId === undefined || !route.chats || route.chats.includes(chatId)) &&
+    (chatId === undefined || !route.excludeChats || !route.excludeChats.includes(chatId)) &&
     (!ownWatched || route.includeOwnWatchedMessages)
 }

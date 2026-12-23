@@ -121,6 +121,26 @@ test('rejects duplicate and invalid route names, addresses, types and chats', ()
     .every(({ error }) => /重复/.test(error)))
 })
 
+test('status shows the excludeChats count for a route that sets it', (context) => {
+  const { run: status } = cliFixture(context)
+  const result = status({ routes: [
+    { name: 'default', webhookUrl: webhookAddress(), excludeChats: ['oc_excludedchat', 'oc_excludedchat'] }
+  ] })
+  assert.equal(result.status, 0)
+  assert.match(result.stdout, /^路由 default 已配置，类型 .*，群 不限（0 个筛选群），排除群 1 个，最近送达/m)
+})
+
+test('status reports an invalid excludeChats with the Chinese validation message', (context) => {
+  const { run: status } = cliFixture(context)
+  const result = status({ routes: [
+    { name: 'default', webhookUrl: webhookAddress(), excludeChats: ['bad-chat-id'] }
+  ] })
+  assert.equal(result.status, 1)
+  assert.match(result.stdout, /^路由 default 无效/m)
+  assert.match(result.stdout, /排除群 无效/)
+  assert.match(result.stderr, /excludeChats 必须是由飞书群聊编号组成的数组/)
+})
+
 test('doctor --json emits the same checks as the line-oriented report', (context) => {
   const { run } = cliFixture(context)
   const config = { webhookUrl: webhookAddress() }
