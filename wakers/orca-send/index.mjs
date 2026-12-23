@@ -18,6 +18,10 @@ const acceptedDeliveries = new Set(['admitted_queued', 'admitted_submitted'])
 const replayableErrors = new Set(['runtime_timeout', 'runtime_unavailable', 'operation_unknown'])
 const localJson = ['--environment', 'local', '--json']
 
+// Types rendered from this module's own notice templates; they never become a
+// Feishu conversation handoff, even when a batch of synthetic events is present.
+const NOTICE_TYPES = new Set(['delivery_test', 'send_receipt', 'login_expired', ...CHANNEL_EVENTS])
+
 // Failed before anything reached Orca, so sending it later cannot deliver it twice.
 const unsent = (reason) => ({ ok: false, unsent: true, reason })
 
@@ -53,9 +57,24 @@ async function openChatsWithRetry(entry, bot, options, invoke) {
   }
 }
 
-async function resolveSession(entry, { bot, chat }, options, invoke, readChats = openChats) {
-  const matches = (await readChats(entry, bot, options, invoke)).filter((row) => chat ? row.id === chat : row.home === true)
-  return matches.length === 1 ? matches[0].id : undefined
+// Notices and test deliveries are not Feishu conversations, so they take the
+// receipt-verified Agent Send path. A fixed inbox chat receives them while open;
+// once it is closed the unique Home chat is the fallback, matching the
+// conversation handoff contract. Pinned orcaChat and plain bot routes keep theirs.
+async function resolveSession(entry, { bot, chat, inbox }, options, invoke, readChats = openChats) {
+  const rows = await readChats(entry, bot, options, invoke)
+  if (chat) {
+    const matches = rows.filter((row) => row.id === chat)
+    return matches.length === 1 ? matches[0].id : undefined
+  }
+  if (inbox) {
+    const fixed = rows.find((row) => row.id.toLowerCase() === inbox)
+    if (fixed) return fixed.id
+    const homes = rows.filter((row) => row.home === true)
+    return homes.length === 1 ? homes[0].id : undefined
+  }
+  const homes = rows.filter((row) => row.home === true)
+  return homes.length === 1 ? homes[0].id : undefined
 }
 
 export async function checkOrcaTarget(entry, target, signal, invoke = execute) {
@@ -437,8 +456,9 @@ export function createOrcaDelivery({ entry, target, readMessages, readComment, s
   return {
     async post(payload, events = [], persistInput) {
       signal.throwIfAborted()
-      // Status notices are not Feishu conversations; they keep going to the Home chat.
-      if (perConversation && events.length && !['delivery_test', 'login_expired', ...CHANNEL_EVENTS].includes(payload.type)) {
+      // Conversation batches use handoff; notice/test types stay on Agent Send.
+      // resolveSession below still routes them to a configured fixed inbox chat.
+      if (perConversation && events.length && !NOTICE_TYPES.has(payload.type)) {
         return perConversation.post(payload, events, persistInput)
       }
       let sessionId
@@ -449,6 +469,9 @@ export function createOrcaDelivery({ entry, target, readMessages, readComment, s
         return unsent('无法查询目标 Orca 会话。')
       }
       if (!sessionId) return unsent('未找到目标 Orca 会话。')
+      if (target.inbox && sessionId.toLowerCase() !== target.inbox) {
+        log?.('固定收件 Orca 会话不可用，改投 Home 会话。')
+      }
       let text
       if (payload.type === 'delivery_test') text = `${source}\n\n${testLabel}。`
       else if (payload.type === 'send_receipt') {
