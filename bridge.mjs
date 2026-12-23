@@ -1,5 +1,5 @@
 import { hubMessage, deliveryResult, notificationEvent, updatePayload } from './message.mjs'
-import { pendingBatches } from './conversation-updates.mjs'
+import { blockingOrderKeys, deliveryOrderKeys, pendingBatches } from './conversation-updates.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { DEFAULT_BATCH, DEFAULT_POST_TIMEOUT_MS } from './config.mjs'
 import { createLarkSource, isMessageId, LarkError, SEARCH_TYPES } from './sources/lark-cli/index.mjs'
@@ -19,6 +19,52 @@ const CONCURRENT_CONVERSATIONS = 3
 // An Orca batch is checked again, or resent when nothing reached Orca, 1 minute after it failed and then
 // after another 2, 4, 8 and 16 minutes; after the fifth try it is left for review.
 const ORCA_MAX_CHECKS = 5
+export const SLEEP_GAP_MS = 15_000
+export const WAKE_SETTLE_MS = 15_000
+export const WAKE_EXPEDITE_COOLDOWN_MS = 120_000
+
+export function createSleepWatcher({ now = Date.now, pause = sleep, gapMs = SLEEP_GAP_MS, onResume } = {}) {
+  async function wait(ms, signal) {
+    const delay = Math.max(0, ms)
+    const before = now()
+    await pause(delay, undefined, { signal })
+    const overshoot = now() - before - delay
+    if (overshoot >= gapMs) onResume?.(overshoot)
+    return overshoot
+  }
+  return { wait }
+}
+
+export function createRouteWaiter(signal, { now = Date.now, pause = sleep, gapMs = SLEEP_GAP_MS, onResume } = {}) {
+  let pending = false
+  let controller
+  function wake() {
+    pending = true
+    controller?.abort()
+  }
+  async function wait(ms) {
+    signal.throwIfAborted()
+    if (pending) {
+      pending = false
+      return 0
+    }
+    const delay = Math.max(0, ms)
+    const before = now()
+    controller = new AbortController()
+    try {
+      await pause(delay, undefined, { signal: AbortSignal.any([signal, controller.signal]) })
+    } catch (error) {
+      if (!controller.signal.aborted || signal.aborted) throw error
+    } finally {
+      controller = undefined
+      pending = false
+    }
+    const overshoot = now() - before - delay
+    if (overshoot >= gapMs) onResume?.(overshoot)
+    return overshoot
+  }
+  return { wake, wait }
+}
 
 
 export { toEvent } from './sources/lark-cli/events.mjs'
@@ -52,7 +98,8 @@ export function createChecker({
   lark, source: suppliedSource, state, post, signal, log, since = null, pageLimit = 1,
   watchLogin = false, now = Date.now, pause = sleep, watchChats = [], topicLimit = DEFAULT_TOPIC_LIMIT,
   routes = post ? [{ name: 'default', post }] : [], batch = DEFAULT_BATCH, backgroundDelivery = false,
-  postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory, onMention
+  postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory, onMention, onDeliveryReady, onVerifyReady,
+  wakeSettleMs = WAKE_SETTLE_MS, wakeCooldownMs = WAKE_EXPEDITE_COOLDOWN_MS
 }) {
   const enabled = routes.length > 0
   const orcaEnabled = routes.some(({ orca }) => orca)
@@ -74,9 +121,133 @@ export function createChecker({
   let cursor = since ?? state?.get('cursor') ?? null
   let loginExpiry = watchLogin ? state?.get('loginExpiry') : null
   let initialized = false
+  let lastResumeAt = -Infinity
+  const failedAt = new Map()
+  const recoveryExpedited = new Set()
   const verificationTarget = ({ automationId, orca }) => orca ? `orca:${orca.bot}:${orca.chat ?? 'home'}` : automationId
+  const isOrcaVerifyRoute = (route) => Boolean((route.replayOrca || route.waker?.id === 'orca-send') && verificationTarget(route))
+  const canVerifyRoute = (route) => isOrcaVerifyRoute(route) || Boolean(route.automationId && (route.waker?.verify || readHistory))
   const routeBatch = (route) => ({ ...batch,
     maxMessages: Math.min(batch.maxMessages, route.waker?.capabilities.batch_max ?? (route.orca ? ORCA_BATCH_LIMIT : MAX_BATCH)) })
+  const clearBatchTracking = (id) => {
+    failedAt.delete(id)
+    recoveryExpedited.delete(id)
+  }
+
+  function batchOrderSets(events) {
+    const owner = state.get('identity')?.ownerId
+    const blocking = new Set()
+    const candidate = new Set()
+    for (const event of events) {
+      const message = hubMessage(event, owner)
+      for (const key of blockingOrderKeys(message)) blocking.add(key)
+      for (const key of deliveryOrderKeys(message)) candidate.add(key)
+    }
+    return { blocking, candidate }
+  }
+
+  function blockedKeysForRoute(route) {
+    if (!canVerifyRoute(route)) return new Set()
+    const keys = new Set()
+    for (const batch of state.pendingVerificationBatches(route.name, verificationTarget(route), ORCA_MAX_CHECKS)) {
+      for (const key of batchOrderSets(batch.events).blocking) keys.add(key)
+    }
+    return keys
+  }
+
+  function readyBatches(route) {
+    const blocked = blockedKeysForRoute(route)
+    const groups = pendingBatches(state.pending(route.name), routeBatch(route), state.get('identity')?.ownerId)
+    if (!blocked.size) return groups
+    return groups.filter(({ orderKeys }) => !orderKeys.some((key) => blocked.has(key)))
+  }
+
+  function pendingOrderIndex(route, target) {
+    return state.pendingVerificationBatches(route.name, target, ORCA_MAX_CHECKS).map((batch) => ({
+      id: batch.id, ...batchOrderSets(batch.events)
+    }))
+  }
+
+  function hasEarlierPending(pending, batch) {
+    const keys = batchOrderSets(batch.events).candidate
+    if (!keys.size) return false
+    for (const earlier of pending) {
+      if (earlier.id >= batch.id) break
+      for (const key of keys) if (earlier.blocking.has(key)) return true
+    }
+    return false
+  }
+
+  function removePending(pending, id) {
+    const index = pending.findIndex((item) => item.id === id)
+    if (index >= 0) pending.splice(index, 1)
+  }
+
+  function expediteOnDeliverySuccess(route, deliveredAt, attemptStartedAt) {
+    if (!canVerifyRoute(route)) return 0
+    const target = verificationTarget(route)
+    const isOrca = isOrcaVerifyRoute(route)
+    const updated = state.reschedulePendingBatches(route.name, target, (batch) => {
+      if (batch.nextCheck <= deliveredAt) return null
+      const anchor = Math.max(batch.from, failedAt.get(batch.id) ?? 0)
+      // A concurrent send started before this batch failed does not prove recovery after that failure.
+      if (attemptStartedAt < anchor) return null
+      if (!isOrca) {
+        const earliest = Math.max(deliveredAt, batch.from + VERIFY_DELAY_MS)
+        return earliest < batch.nextCheck ? earliest : null
+      }
+      if (recoveryExpedited.has(batch.id) && deliveredAt < anchor + VERIFY_DELAY_MS) return null
+      return deliveredAt
+    }, ORCA_MAX_CHECKS)
+    for (const { id } of updated) recoveryExpedited.add(id)
+    if (updated.length) {
+      log(`路由 ${route.name} 投递已恢复，提前唤醒 ${updated.length} 个待重投批次。`)
+      onVerifyReady?.(route.name)
+    }
+    return updated.length
+  }
+
+  function onSystemResume(gapMs = 0) {
+    if (!enabled) return { expedited: 0, deferred: 0, debounced: false }
+    const at = now()
+    const debounceMs = Math.min(wakeSettleMs, 5_000)
+    if (at < lastResumeAt + debounceMs) return { expedited: 0, deferred: 0, debounced: true }
+    lastResumeAt = at
+    const settleAt = at + wakeSettleMs
+    let expedited = 0
+    let deferred = 0
+    for (const route of routes) {
+      if (!canVerifyRoute(route)) continue
+      const target = verificationTarget(route)
+      const cooldownMs = isOrcaVerifyRoute(route) ? wakeCooldownMs : VERIFY_DELAY_MS
+      let routeExpedited = 0
+      let routeDeferred = 0
+      const updated = state.reschedulePendingBatches(route.name, target, (batch) => {
+        if (batch.nextCheck < settleAt) {
+          routeDeferred += 1
+          return settleAt
+        }
+        const anchor = Math.max(batch.from, failedAt.get(batch.id) ?? 0)
+        const earliest = Math.max(settleAt, anchor + cooldownMs)
+        if (earliest < batch.nextCheck) {
+          routeExpedited += 1
+          return earliest
+        }
+        return null
+      }, ORCA_MAX_CHECKS)
+      expedited += routeExpedited
+      deferred += routeDeferred
+      if (updated.length) {
+        const parts = []
+        if (routeExpedited) parts.push(`提前重投 ${routeExpedited} 个退避批次`)
+        if (routeDeferred) parts.push(`缓冲 ${routeDeferred} 个到期批次`)
+        const gapText = gapMs > 0 ? `（休眠约 ${Math.round(gapMs / 1000)} 秒）` : ''
+        log(`路由 ${route.name} 检测到系统唤醒${gapText}，${parts.join('，')}。`)
+        onVerifyReady?.(route.name)
+      }
+    }
+    return { expedited, deferred, debounced: false }
+  }
 
   async function postRoute(route, payload, events) {
     const persist = route.orca ? (input) => state.prepareOrcaAttempt(route.name, events[0], input) : undefined
@@ -94,19 +265,25 @@ export function createChecker({
     let ambiguous = false
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       signal.throwIfAborted()
-      if (now() + postTimeoutMs > deadline || !state.beginAttempt(now(), events, limit, attempt === 0, name,
+      const attemptAt = now()
+      if (attemptAt + postTimeoutMs > deadline || !state.beginAttempt(attemptAt, events, limit, attempt === 0, name,
         target && { automationId: target, payload })) break
       attempted = true
       if (quotaBatch && attempt === 0) log(`路由 ${name} 接近小时限额，合并提醒「还有 ${events.length} 条」。`)
       const result = await postRoute(route, payload, events)
       if (result.ok) {
-        state.deliver(name, now(), events, source.deliveryCheckpoints, result.receipt)
+        const deliveredAt = now()
+        state.deliver(name, deliveredAt, events, source.deliveryCheckpoints, result.receipt)
+        expediteOnDeliverySuccess(route, deliveredAt, attemptAt)
         return true
       }
       reason = result.reason
       if (orca) {
+        const failedTime = now()
+        const retryable = Boolean(result.request_id || result.unsent)
         // A request ID is checked again under that ID; a batch that never reached Orca is sent again later.
-        state.failVerification(name, events[0], Boolean(result.request_id || result.unsent), now() + VERIFY_DELAY_MS, result)
+        const batchId = state.failVerification(name, events[0], retryable, failedTime + VERIFY_DELAY_MS, result)
+        if (batchId && retryable) failedAt.set(batchId, failedTime)
         log(`路由 ${name} 投递未获 Accepted 回执（${reason}），共 ${events.length} 条${result.unsent ? '，稍后重新投递' : ''}。`)
         return false
       }
@@ -119,7 +296,11 @@ export function createChecker({
       await pause(delay, undefined, { signal })
     }
     if (!attempted) return true
-    if (target) state.failVerification(name, events[0], ambiguous, now() + VERIFY_DELAY_MS)
+    if (target) {
+      const failedTime = now()
+      const batchId = state.failVerification(name, events[0], ambiguous, failedTime + VERIFY_DELAY_MS)
+      if (batchId && ambiguous) failedAt.set(batchId, failedTime)
+    }
     const next = target ? ambiguous ? '待核实' : '待确认' : '留在处理中'
     log(`路由 ${name} 投递失败（${reason}），${events.length} 条${next}。`)
     return false
@@ -133,9 +314,16 @@ export function createChecker({
     const active = new Map()
     let failures = 0
     let rejected
+    const activeConflicts = (group) => {
+      if (active.has(group.key)) return true
+      for (const { blockingKeys } of active.values()) {
+        if (group.orderKeys.some((key) => blockingKeys.has(key))) return true
+      }
+      return false
+    }
     while (true) {
       while (!rejected && active.size < CONCURRENT_CONVERSATIONS && now() + postTimeoutMs <= deadline) {
-        const group = pendingBatches(state.pending(name), limits, state.get('identity')?.ownerId).find(({ key }) => !active.has(key))
+        const group = readyBatches(route).find((candidate) => !activeConflicts(candidate))
         if (!group) break
         const remaining = HOUR_LIMIT - state.attempts(now(), name)
         if (remaining <= 0) {
@@ -161,13 +349,16 @@ export function createChecker({
           }
         }
         const limit = !update && canAggregate && !quotaBatch ? HOUR_LIMIT - 1 : HOUR_LIMIT
-        active.set(key, tryDelivery(route, events, payload, quotaBatch, limit, update, deadline)
+        const blockingKeys = new Set(events.flatMap((message) => blockingOrderKeys(message)))
+        const entry = { blockingKeys }
+        entry.promise = tryDelivery(route, events, payload, quotaBatch, limit, update, deadline)
           .then((delivered) => { if (!delivered) failures += 1 }, (error) => { rejected ??= error })
-          .finally(() => active.delete(key)))
+          .finally(() => active.delete(key))
+        active.set(key, entry)
         if (state.attempts(now(), name) >= limit) break
       }
       if (!active.size) break
-      await Promise.race(active.values())
+      await Promise.race([...active.values()].map(({ promise }) => promise))
     }
     if (rejected) throw rejected
     return failures
@@ -191,12 +382,13 @@ export function createChecker({
     let next = Infinity
     for (const route of targets) {
       const { name } = route
-      const pending = state.pending(name)
+      const groups = readyBatches(route)
+      if (!groups.length) continue
       if (state.attempts(now(), name) >= HOUR_LIMIT) {
-        if (pending.some(({ deferred }) => !deferred)) return 0
+        if (groups.some(({ rows }) => rows.some(({ deferred }) => !deferred))) return 0
         continue
       }
-      next = Math.min(next, pendingBatches(pending, routeBatch(route))[0]?.dueAt ?? Infinity)
+      next = Math.min(next, groups[0].dueAt)
     }
     return next
   }
@@ -205,7 +397,7 @@ export function createChecker({
     if (enabled) {
       const interrupted = state.settleInterrupted()
       if (interrupted) log(`发现 ${interrupted} 条处理中消息，已标待确认。`)
-      if (orcaEnabled) state.settleInterruptedOrca()
+      if (orcaEnabled) state.settleInterruptedOrca(ORCA_MAX_CHECKS)
       for (const { name, automationId } of routes) {
         if (automationId) state.adoptInterrupted(name, automationId, now(), (event) =>
           event.type === 'chat_update' || event.type === 'thread_update' ? updatePayload([event]) : publicEvent(event))
@@ -216,16 +408,24 @@ export function createChecker({
   async function replay(route, batch) {
     const { name } = route
     signal.throwIfAborted()
-    if (!state.beginReplay(now(), name, batch, HOUR_LIMIT)) return 'deferred'
+    const attemptAt = now()
+    if (!state.beginReplay(attemptAt, name, batch, HOUR_LIMIT)) return 'deferred'
     const result = await postRoute(route, batch.payload, batch.events)
     if (result.ok) {
-      state.deliver(name, now(), batch.events, source.deliveryCheckpoints)
+      const deliveredAt = now()
+      state.deliver(name, deliveredAt, batch.events, source.deliveryCheckpoints)
+      clearBatchTracking(batch.id)
+      expediteOnDeliverySuccess(route, deliveredAt, attemptAt)
       log(`路由 ${name} 补投已送达 ${batch.events.length} 条。`)
       return 'delivered'
     }
-    state.failVerification(name, batch.events[0], result.ambiguous === true, now() + VERIFY_DELAY_MS)
-    log(`路由 ${name} 补投${result.ambiguous ? '结果待核实' : '失败'}，共 ${batch.events.length} 条。`)
-    return result.ambiguous ? 'pending' : 'failed'
+    const failedTime = now()
+    const ambiguous = result.ambiguous === true
+    state.failVerification(name, batch.events[0], ambiguous, failedTime + VERIFY_DELAY_MS)
+    if (ambiguous) failedAt.set(batch.id, failedTime)
+    else clearBatchTracking(batch.id)
+    log(`路由 ${name} 补投${ambiguous ? '结果待核实' : '失败'}，共 ${batch.events.length} 条。`)
+    return ambiguous ? 'pending' : 'failed'
   }
 
   function historyFor(route, since) {
@@ -235,34 +435,57 @@ export function createChecker({
   async function verify(route) {
     const { name, automationId, replayOrca } = route
     if (replayOrca || route.waker?.id === 'orca-send') {
-      const due = state.dueBatches(name, verificationTarget(route), now())
-      for (const batch of due.slice(0, CONCURRENT_CONVERSATIONS)) {
+      const target = verificationTarget(route)
+      const due = state.dueBatches(name, target, now()).sort((left, right) => left.id - right.id)
+      if (!due.length) return
+      const pending = pendingOrderIndex(route, target)
+      let processed = 0
+      let settled = false
+      for (const batch of due) {
+        if (processed >= CONCURRENT_CONVERSATIONS) break
         const { orcaUnsent: resend, orcaChecks: checks } = batch
         if (!resend && (!batch.orcaRequestId || !batch.orcaInput)) continue
-        if (!state.beginOrcaCheck(now(), name, batch, HOUR_LIMIT, ORCA_MAX_CHECKS)) continue
+        if (hasEarlierPending(pending, batch)) continue
+        const attemptAt = now()
+        if (!state.beginOrcaCheck(attemptAt, name, batch, HOUR_LIMIT, ORCA_MAX_CHECKS)) continue
+        processed += 1
         // Nothing of an unsent batch reached Orca, so it is sent afresh; any other batch is only checked under its request ID.
         const result = resend ? await postRoute(route, batch.payload, batch.events) :
           route.waker ? await route.waker.verify(batch, batch.from) : await replayOrca(batch.orcaInput, batch.orcaRequestId)
         const action = resend ? '重新投递' : '重放核实'
         if (result.ok) {
-          state.deliver(name, now(), batch.events, source.deliveryCheckpoints, result.receipt)
+          const deliveredAt = now()
+          state.deliver(name, deliveredAt, batch.events, source.deliveryCheckpoints, result.receipt)
+          clearBatchTracking(batch.id)
+          removePending(pending, batch.id)
+          settled = true
+          expediteOnDeliverySuccess(route, deliveredAt, attemptAt)
           log(`路由 ${name} ${action}已获 Accepted 回执，共 ${batch.events.length} 条。`)
           continue
         }
         // A timeout or a request Orca still holds is checked again later, with a growing delay and a bounded count.
+        const failedTime = now()
         const again = Boolean(result.ambiguous || result.request_id || result.unsent) && checks + 1 < ORCA_MAX_CHECKS
         const delay = VERIFY_DELAY_MS * 2 ** (checks + 1)
-        state.failVerification(name, batch.events[0], again, now() + (again ? delay : 0), result)
+        state.failVerification(name, batch.events[0], again, failedTime + (again ? delay : 0), result)
+        if (again) failedAt.set(batch.id, failedTime)
+        else {
+          clearBatchTracking(batch.id)
+          removePending(pending, batch.id)
+          settled = true
+        }
         log(`路由 ${name} ${action}未获 Accepted 回执（${result.reason ?? '原因不明'}），共 ${batch.events.length} 条，` +
           `${again ? `${delay / 60_000} 分钟后再试（第 ${checks + 1}/${ORCA_MAX_CHECKS} 次）` : '留待人工核实'}。`)
       }
+      if (settled) onDeliveryReady?.(name)
       return
     }
     if (!automationId || !(route.waker?.verify || readHistory)) return
-    const due = state.dueBatches(name, automationId, now())
+    const due = state.dueBatches(name, automationId, now()).sort((left, right) => left.id - right.id)
     const late = state.lateBatches(name, automationId, now())
     if (!due.length && !late.length) return
     const history = await historyFor(route, Math.min(...[...due, ...late].map(({ from }) => from)))
+    let settled = false
     for (const { message_id } of late) {
       if (!history?.received.has(message_id)) continue
       const createdAt = history.runTimes?.get(message_id)
@@ -270,25 +493,36 @@ export function createChecker({
       state.resolveFailure(name, message_id, 'verified', 'message-hub', note, now(), true)
     }
     for (const id of new Set(late.map((row) => row.id))) state.deferLateCheck(id, now() + VERIFY_DELAY_MS)
+    const pending = due.length ? pendingOrderIndex(route, automationId) : []
     const replays = []
     for (const batch of due) {
       const evidence = deliveryEvidence(history, batch)
       if (evidence === 'received') {
-        state.deliver(name, now(), batch.events, source.deliveryCheckpoints)
+        const deliveredAt = now()
+        state.deliver(name, deliveredAt, batch.events, source.deliveryCheckpoints)
+        clearBatchTracking(batch.id)
+        removePending(pending, batch.id)
+        settled = true
+        expediteOnDeliverySuccess(route, deliveredAt, deliveredAt)
         log(`路由 ${name} 核实已送达 ${batch.events.length} 条。`)
       } else if (evidence === 'absent' && batch.resent) {
         state.failVerification(name, batch.events[0], false, now())
+        clearBatchTracking(batch.id)
+        removePending(pending, batch.id)
+        settled = true
         log(`路由 ${name} 补投后核实未送达 ${batch.events.length} 条，留待人工检查。`)
       } else {
         state.deferVerification(batch.id, now() + VERIFY_DELAY_MS)
-        if (evidence === 'absent') replays.push(batch)
+        if (evidence === 'absent' && !hasEarlierPending(pending, batch)) replays.push(batch)
       }
     }
     // Bound each sweep and give batches skipped by the delivery quota another chance later.
     await deliverToRoutes(replays.slice(0, CONCURRENT_CONVERSATIONS), async (batch) => {
-      await replay(route, batch)
+      const outcome = await replay(route, batch)
+      if (outcome === 'delivered' || outcome === 'failed') settled = true
       return 0
     })
+    if (settled) onDeliveryReady?.(name)
   }
 
   async function replayHeld(route, batch) {
@@ -325,12 +559,20 @@ export function createChecker({
       const { name, orca } = route
       const target = verificationTarget(route)
       signal.throwIfAborted()
-      if (!state.beginNotice(now(), HOUR_LIMIT, name, expiry, id, payload, target)) return 0
+      const attemptAt = now()
+      if (!state.beginNotice(attemptAt, HOUR_LIMIT, name, expiry, id, payload, target)) return 0
       const event = { message_id: id }
       const result = await postRoute(route, payload, [event])
-      if (result.ok) state.deliver(name, now(), [event], undefined, result.receipt)
-      else if (target) state.failVerification(name, event, orca ? Boolean(result.request_id || result.unsent) : result.ambiguous === true,
-        now() + VERIFY_DELAY_MS, orca ? result : undefined)
+      if (result.ok) {
+        const deliveredAt = now()
+        state.deliver(name, deliveredAt, [event], undefined, result.receipt)
+        expediteOnDeliverySuccess(route, deliveredAt, attemptAt)
+      } else if (target) {
+        const failedTime = now()
+        const retryable = orca ? Boolean(result.request_id || result.unsent) : result.ambiguous === true
+        const batchId = state.failVerification(name, event, retryable, failedTime + VERIFY_DELAY_MS, orca ? result : undefined)
+        if (batchId && retryable) failedAt.set(batchId, failedTime)
+      }
       const label = payload.type === 'login_expired' ? '登录失效' : '网页通道'
       log(`路由 ${name} ${label}提醒${result.ok ? '已送达' : '未获成功响应'}。`)
       return 0
@@ -418,7 +660,8 @@ export function createChecker({
   }
 
   // Bot sources own no resources to close; the daemon still closes every checker before it reloads.
-  return { start, poll, notify, flush, nextDeliveryAt, verify, replayHeld, close: () => source.close?.(),
+  return { start, poll, notify, flush, nextDeliveryAt, verify, replayHeld, onSystemResume,
+    close: () => source.close?.(),
     listen: source.listen && (() => source.listen(admit)) }
 }
 

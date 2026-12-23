@@ -338,7 +338,7 @@ async function main(argv, signal) {
     const source = config.botSource && createBotSource({ entry, config: config.botSource, lark, state, signal: runSignal, log })
     if (source) await source.init()
     else if (state?.get('identity')?.type === 'lark-bot') throw new InputError('此数据目录属于机器人来源。')
-    const { createChecker, createWebhook } = await import('./bridge.mjs')
+    const { createChecker, createRouteWaiter, createSleepWatcher, createWebhook } = await import('./bridge.mjs')
     const readDocComment = config.botSource?.docComments ? createCommentReader(lark) : null
     const readComment = readDocComment && ((event, readSignal) => readDocComment(event, state.get('identity')?.ownerId, readSignal))
     const readHistory = createOrcaHistory({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal, log })
@@ -356,11 +356,15 @@ async function main(argv, signal) {
       return { ...route, waker }
     }) : []
     let observeMention
+    const deliverWaiters = new Map()
+    const verifyWaiters = new Map()
     checker = createChecker({
       lark, source, state, routes, signal: runSignal, log, since, pageLimit: command === '--once' ? 3 : 1,
       onMention(chatId, time) {
         try { observeMention?.(chatId, time) } catch { log('网页漏推统计暂不可用。') }
       },
+      onDeliveryReady: (name) => deliverWaiters.get(name)?.wake(),
+      onVerifyReady: (name) => verifyWaiters.get(name)?.wake(),
       watchLogin: command === 'run', watchChats: config.watchChats, topicLimit: config.topicLimit,
       batch: config.batch, backgroundDelivery: command === 'run', postTimeoutMs: config.postTimeoutMs,
       readHistory
@@ -374,6 +378,10 @@ async function main(argv, signal) {
         result.failures += await checker.flush()
       }
       await Promise.all(routes.map(checker.verify))
+      while (Number.isFinite(checker.nextDeliveryAt())) {
+        await sleep(Math.max(0, checker.nextDeliveryAt() - Date.now()), undefined, { signal: runSignal })
+        result.failures += await checker.flush()
+      }
       if (writable) {
         const delay = state.subscriptions.nextInitialWake() - Date.now()
         if (delay > 0 && delay <= 1000) await sleep(delay, undefined, { signal: runSignal })
@@ -389,6 +397,12 @@ async function main(argv, signal) {
     for (const check of checks) if (!check.ok) log(check.next)
     const wakePoll = createPollWake(runSignal)
     const notify = (payload) => gate.deliver(() => checker.notify(payload))
+    const onResume = (overshoot) => checker.onSystemResume(overshoot)
+    const pollWaiter = createSleepWatcher({ onResume })
+    for (const { name } of routes) {
+      deliverWaiters.set(name, createRouteWaiter(runSignal, { onResume }))
+      verifyWaiters.set(name, createRouteWaiter(runSignal, { onResume }))
+    }
     let switched = false
     async function poll() {
       const intervalMs = source ? heartbeatMs : config.intervalSeconds * 1000
@@ -428,20 +442,22 @@ async function main(argv, signal) {
         }
         const interval = loginExpired ? expiredLoginInterval : intervalMs
         if (active.length) await wakePoll.wait(started, interval, loginExpired)
-        else await sleep(Math.max(0, started + interval - Date.now()), undefined, { signal: runSignal })
+        else await pollWaiter.wait(Math.max(0, started + interval - Date.now()), runSignal)
       }
     }
     async function deliver(route) {
+      const waiter = deliverWaiters.get(route.name)
       while (!runSignal.aborted) {
         const delay = checker.nextDeliveryAt([route]) - Date.now()
         if (delay <= 0 && !gate.paused) await gate.deliver(() => checker.flush([route]))
-        else await sleep(gate.paused ? 1000 : Math.min(1000, delay), undefined, { signal: runSignal })
+        else await waiter.wait(gate.paused ? 1000 : Math.min(1000, delay))
       }
     }
     async function verify(route) {
+      const waiter = verifyWaiters.get(route.name)
       while (!runSignal.aborted) {
         await gate.deliver(() => checker.verify(route))
-        await sleep(1000, undefined, { signal: runSignal })
+        await waiter.wait(1000)
       }
     }
     async function wake() {
