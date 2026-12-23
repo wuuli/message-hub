@@ -178,7 +178,7 @@ Bot 会安装和配置小桥。点完 **Copy URL**，回复「已复制」即可
 
 小桥用当前配置的飞书用户 profile 读取原文，将发送人、时间、原文和定位链接作为外部引用交给本机 Orca。直投每批最多 10 条，超长正文会标明截断。`orca agent send` 返回 Accepted 后，状态库记录 Orca 生成的 request ID 和回执。用 `message-hub status <消息编号> --route <名称>` 查看回执。若 Orca 报告结果未知并给出 request ID，小桥只对该请求重放核实。若未取得 request ID 或重放后仍缺回执，需核实 Orca 会话，再用 `reconcile` 登记结果。
 
-`message-hub doctor` 用只读命令检查 CLI 和目标。需要主动验收时，运行 `message-hub test-delivery --route <名称>`，向该 Orca 会话发送一条「投递测试，忽略即可」，并输出回执。
+`message-hub doctor` 用只读命令检查 CLI 和目标。需要主动验收时，运行 `message-hub test-delivery --route <名称>`，向该路由当前解析出的 Orca 会话（默认 Home、`orcaChat` 指定会话，或打开中的 `orcaInboxChat` 固定收件会话）发送一条「投递测试，忽略即可」，并输出回执。固定收件会话关闭时会改投唯一 Home。
 
 ## 接收发给飞书机器人的消息
 
@@ -259,7 +259,7 @@ message-hub status
 - 在发给 Orca 之前就失败的批次，例如读取飞书原文超时，或查询会话列表失败，此时还没有 request ID，小桥稍后会重新投递。
 - 核实和重新投递都在失败 1 分钟后进行。之后依次间隔 2、4、8、16 分钟，最多 5 次。仍不成功的批次留给人工，用 `reconcile` 登记结果。
 - 群名和群类型以机器人身份读取。读取失败时标题写「飞书群聊」，带话题编号的消息按话题区分。
-- `test-delivery` 和登录失效提醒仍发往 Home。
+- `test-delivery` 与状态提醒（`send_receipt`、`login_expired`、`channel_degraded`、`channel_login_expired`）不进入按会话 chat，仍经 Agent Send 发往 Home。
 
 ### 固定收件 chat
 
@@ -270,7 +270,8 @@ message-hub status
 - 回应中断或进程重启时，按原 request ID 重放核实，不改投 Home，避免同一批消息投递两次。
 - 这个 chat 正在带 Run 时，Orca 把邮件放进该 Run 的信箱，回执写的是 `run:<Run 编号>`。只要它与回执里的 `run_id` 一致，就按投到这个 chat 计。
 - 这个 chat 已关闭时，`doctor` 的 Orca bot 路由检查会报错并注明投递将改投 Home。
-- `test-delivery` 和登录失效提醒仍发往 Home。
+- `test-delivery` 与状态提醒（`send_receipt`、`login_expired`、`channel_degraded`、`channel_login_expired`）不是飞书会话，不走 handoff，而用 `orca agent send` 按回执核实直接发到这个固定会话；会话打开时回执的 `orcaSessionId` 就是它。
+- 固定会话已关闭或不在打开的会话列表中时，这些提醒与普通消息一致改投目标 bot 唯一的 Home，并在日志记一行；无法确定唯一 Home 时返回未发送/待核实状态（`unsent`），稍后重试或人工对账，不会静默投到别处。回应中断按原 request ID 重放，仍指向首次解析出的会话，不重复投递。
 
 ### 跟进机器人参与过的话题
 

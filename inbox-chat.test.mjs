@@ -262,7 +262,7 @@ test('mail Orca records against another chat or an unrelated Run is not sent aga
   }
 })
 
-test('the inbox check passes while the chat is open and status notices keep Home', async () => {
+test('the inbox check passes while the chat is open and notices follow the fixed inbox', async () => {
   const orca = fakeOrca()
   assert.equal(await checkOrcaTarget('orca', target, signal, orca.invoke), undefined)
   orca.open.delete(inbox)
@@ -273,12 +273,13 @@ test('the inbox check passes while the chat is open and status notices keep Home
   const invoke = async (entry, args) => {
     calls.push(args[0])
     if (args[0] === 'bot') return { stdout: JSON.stringify({ ok: true, result: { chats: [{ id: home, home: true }, { id: inbox }] } }) }
+    assert.equal(args[0], 'agent')
     const id = args[args.indexOf('--id') + 1].split(':')[1]
     const receipt = { orcaSessionId: id, requestId: uuid(10), delivery: 'admitted_queued' }
     return { stdout: JSON.stringify({ ok: true, result: { status: 'accepted', receipt } }) }
   }
   const result = await delivery({ invoke }).post({ type: 'delivery_test' }, [])
   assert.equal(result.ok, true)
-  assert.equal(result.receipt.orcaSessionId, home)
+  assert.equal(result.receipt.orcaSessionId, inbox)
   assert.deepEqual(calls, ['bot', 'agent'])
 })
