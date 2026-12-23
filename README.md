@@ -168,13 +168,39 @@ Bot 会安装和配置小桥。点完 **Copy URL**，回复「已复制」即可
 ```
 
 - `name` 必须唯一，只用小写字母、数字和连字符。省略 `types` 时接收全部类型。省略 `chats` 时不限群。`login_expired` 等没有 `chat_id` 的事件只按类型匹配。
-- `watchChats` 指定小桥要查询哪些群，`routes[].chats` 筛选已经查到的事件。一次搜索结果可以同时送给多个 Bot。
+- `chats` 是群聊白名单：只有 `chat_id` 命中的群事件才进入该路由。`excludeChats` 是可选的群聊黑名单，取值同样是飞书群聊编号（`oc_` 开头）数组，重复编号自动去重；事件的 `chat_id` 命中其中任一项时该路由不匹配。省略 `excludeChats` 或传空数组表示不排除。
+- 没有 `chat_id` 的系统事件（如 `login_expired`、`channel_degraded`、`channel_login_expired`）不受 `excludeChats` 影响，仍按 `types` 正常匹配。`excludeChats` 与 `chats` 同时配置时，先要求通过 `chats` 白名单，再排除 `excludeChats` 命中的群。
+- `watchChats` 指定小桥要查询哪些群，`routes[].chats` / `routes[].excludeChats` 筛选已经查到的事件。一次搜索结果可以同时送给多个 Bot。
 - 顶层 `webhookUrl` 对应接收全部事件的 `default` 路由，与 `routes` 同时填写时追加到末尾。已有的投递记录与配额自动迁到 `default`。
-- 重新启动小桥后，用 `message-hub status` 检查各路由的配置、类型、筛选群数、最近送达时间和投递计数。升级前的投递记录可能没有送达时间。
+- 重新启动小桥后，用 `message-hub status` 检查各路由的配置、类型、筛选群数、排除群数、最近送达时间和投递计数。升级前的投递记录可能没有送达时间。
+
+### 让某个群只进专用路由、不重复进兜底路由
+
+兜底的 `default` 路由通常接收所有群。若想让某个群由专用路由独占，又不想把 `default` 改成枚举全部群的白名单，就在 `default` 上用 `excludeChats` 排除该群，并让专用路由用 `chats` 精确接收它：
+
+```json
+{
+  "routes": [
+    {
+      "name": "default",
+      "orcaBot": "bot:<默认名称或 ID>",
+      "excludeChats": ["oc_example1"]
+    },
+    {
+      "name": "project",
+      "orcaBot": "bot:<专用名称或 ID>",
+      "types": ["mentioned", "chat_update", "thread_update"],
+      "chats": ["oc_example1"]
+    }
+  ]
+}
+```
+
+这样 `oc_example1` 的群事件只命中 `project`，不会双投 `default`；其他群和私聊仍由 `default` 接收。`login_expired` 等没有群编号的系统告警仍只命中 `default`，不会落到限定了 `types` 的 `project`。示例中的 `oc_example1` 是占位编号，实际使用时替换为真实群编号。
 
 ## Orca bot 直投
 
-在 `config.local.json` 的 `routes` 中添加 `{"name":"default","orcaBot":"bot:<名称或 ID>"}`。每次新投递都会查询该 bot 当前的 Home。配置 `orcaChat` 可指定该 bot 的一个现有会话 UUID。直投路由也可设置 `types` 和 `chats`。在直投路由上启用 `includeOwnWatchedMessages` 可接收本人在监听群发的消息，默认只接收其他人发的消息。
+在 `config.local.json` 的 `routes` 中添加 `{"name":"default","orcaBot":"bot:<名称或 ID>"}`。每次新投递都会查询该 bot 当前的 Home。配置 `orcaChat` 可指定该 bot 的一个现有会话 UUID。直投路由也可设置 `types`、`chats` 和 `excludeChats`。在直投路由上启用 `includeOwnWatchedMessages` 可接收本人在监听群发的消息，默认只接收其他人发的消息。
 
 小桥用当前配置的飞书用户 profile 读取原文，将发送人、时间、原文和定位链接作为外部引用交给本机 Orca。直投每批最多 10 条，超长正文会标明截断。`orca agent send` 返回 Accepted 后，状态库记录 Orca 生成的 request ID 和回执。用 `message-hub status <消息编号> --route <名称>` 查看回执。若 Orca 报告结果未知并给出 request ID，小桥只对该请求重放核实。若未取得 request ID 或重放后仍缺回执，需核实 Orca 会话，再用 `reconcile` 登记结果。
 

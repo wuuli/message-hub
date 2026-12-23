@@ -95,13 +95,15 @@ async function status(state, config, signal, print, larkClient) {
     print(`路由 ${row.route}，${row.outcome === 'closed' ? '人工结案' : '已核实送达'} ${row.count} 条。`)
   }
   if (!config.routes.length) print('Webhook 未配置')
-  for (const { name, types, chats, error, automationId, orca } of config.routes) {
+  for (const { name, types, chats, excludeChats, error, automationId, orca } of config.routes) {
     const counts = state?.counts(name) ?? {}
     const summary = Object.entries(countLabels).map(([key, label]) => `${label} ${counts[key] ?? 0} 条`)
     const typeLabel = types === null ? '无效' : (types ?? (config.botSource ? BOT_EVENT_TYPES : USER_EVENT_TYPES)).join(', ') || '无'
     const chatLabel = chats === null ? '无效' : chats === undefined ? '不限（0 个筛选群）' : `${chats.length} 个`
+    const excludeLabel = excludeChats === null ? '，排除群 无效'
+      : excludeChats === undefined ? '' : `，排除群 ${excludeChats.length} 个`
     const lastDelivery = state?.get(`lastDelivery:${name}`) ?? '尚无记录'
-    print(`路由 ${name} ${error ? '无效' : '已配置'}，类型 ${typeLabel}，群 ${chatLabel}，最近送达 ${lastDelivery}，${summary.join('，')}`)
+    print(`路由 ${name} ${error ? '无效' : '已配置'}，类型 ${typeLabel}，群 ${chatLabel}${excludeLabel}，最近送达 ${lastDelivery}，${summary.join('，')}`)
     const recovery = state?.verificationCounts(name, now) ?? {}
     if (automationId || orca || Object.values(recovery).some(Boolean)) {
       print(`  ${verificationSummary(recovery)}`)
