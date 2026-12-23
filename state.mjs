@@ -426,12 +426,15 @@ export function openState(directory, writable = false, acquireLock = writable) {
     settleInterrupted() {
       return db.prepare("UPDATE messages SET status = 'unconfirmed' WHERE status = 'processing'").run().changes
     },
-    settleInterruptedOrca() {
+    settleInterruptedOrca(maxChecks = Infinity) {
       // A batch with a request ID is checked again under that ID, and one with nothing stored never reached Orca.
-      // Only a prepared send without a request ID, or a request without its input, cannot be checked or resent safely.
+      // Only a prepared send without a request ID, a request without its input, or a batch that already used
+      // every retry check cannot be checked or resent safely.
+      const exhausted = Number.isFinite(maxChecks) && verificationColumns.includes('orca_checks')
+        ? ` OR orca_checks >= ${Math.floor(maxChecks)}` : ''
       db.prepare(`UPDATE verification_batches SET status='failed', orca_input=NULL
         WHERE status='pending' AND automation_id GLOB 'orca:*'
-        AND ((orca_request_id IS NULL AND orca_input IS NOT NULL) OR (orca_request_id IS NOT NULL AND orca_input IS NULL))
+        AND ((orca_request_id IS NULL AND orca_input IS NOT NULL) OR (orca_request_id IS NOT NULL AND orca_input IS NULL)${exhausted})
         AND EXISTS (SELECT 1 FROM messages WHERE verification_id=verification_batches.id AND status='unconfirmed')`).run()
     },
     counts(route = 'default') {
@@ -510,6 +513,69 @@ export function openState(directory, writable = false, acquireLock = writable) {
             SELECT 1 FROM messages WHERE verification_id = b.id AND status = 'processing'
           ) ORDER BY next_check_ms, id
       `).all(route, automationId, now).map(batchFromRow)
+    },
+    pendingVerificationBatches(route, automationId, maxChecks = Infinity) {
+      if (!supportsVerification || !automationId) return []
+      const hasChecks = Number.isFinite(maxChecks) && verificationColumns.includes('orca_checks')
+      const hasOrcaInput = verificationColumns.includes('orca_request_id') && verificationColumns.includes('orca_input')
+      const retryableOrca = [
+        ...(hasChecks ? [`b.orca_checks < ${Math.floor(maxChecks)}`] : []),
+        ...(hasOrcaInput ? ['((b.orca_request_id IS NULL AND b.orca_input IS NULL) OR (b.orca_request_id IS NOT NULL AND b.orca_input IS NOT NULL))'] : [])
+      ].join(' AND ')
+      const activeOrRetryable = retryableOrca
+        ? `AND (m.status = 'processing' OR b.automation_id NOT GLOB 'orca:*' OR (${retryableOrca}))` : ''
+      const rows = db.prepare(`
+        SELECT b.id, b.coverage_from_ms, b.next_check_ms, m.message_id, m.payload,
+          ${columns.includes('sender_id') ? 'm.sender_id' : 'NULL AS sender_id'}
+        FROM verification_batches b
+        JOIN messages m ON m.verification_id = b.id
+        WHERE b.route = ? AND b.automation_id = ? AND b.status = 'pending'
+          AND m.status IN ('processing', 'unconfirmed') ${activeOrRetryable} ${excludeClosed}
+        ORDER BY b.id, m.rowid
+      `).all(route, automationId)
+      const batches = new Map()
+      for (const row of rows) {
+        const event = { ...parseStateJson(row.payload) }
+        if (!event.message_id) event.message_id = row.message_id
+        if (row.sender_id && !event.sender_open_id) event.senderOpenId = row.sender_id
+        if (row.message_id !== event.message_id && row.message_id.includes(':')) {
+          event.source = row.message_id.split(':', 1)[0]
+        }
+        if (!batches.has(row.id)) batches.set(row.id, {
+          id: row.id, from: row.coverage_from_ms, nextCheck: row.next_check_ms, events: []
+        })
+        batches.get(row.id).events.push(event)
+      }
+      return [...batches.values()]
+    },
+    reschedulePendingBatches(route, automationId, decide, maxChecks = Infinity) {
+      if (!supportsVerification || !automationId) return []
+      const checkCap = Number.isFinite(maxChecks) && verificationColumns.includes('orca_checks')
+        ? `AND (b.automation_id NOT GLOB 'orca:*' OR b.orca_checks < ${Math.floor(maxChecks)})` : ''
+      const checksCol = verificationColumns.includes('orca_checks') ? 'b.orca_checks' : '0 AS orca_checks'
+      return transaction(db, () => {
+        const rows = db.prepare(`
+          SELECT b.id, b.coverage_from_ms, b.next_check_ms, ${checksCol}
+          FROM verification_batches b
+          WHERE b.route = ? AND b.automation_id = ? AND b.status = 'pending' ${checkCap}
+            AND EXISTS (SELECT 1 FROM messages m WHERE m.verification_id = b.id AND m.status = 'unconfirmed' ${excludeClosed})
+            AND NOT EXISTS (SELECT 1 FROM messages WHERE verification_id = b.id AND status = 'processing')
+          ORDER BY b.next_check_ms, b.id
+        `).all(route, automationId)
+        const update = db.prepare("UPDATE verification_batches SET next_check_ms = ? WHERE id = ? AND status = 'pending'")
+        const updated = []
+        for (const row of rows) {
+          const batch = {
+            id: row.id, from: row.coverage_from_ms, nextCheck: row.next_check_ms, orcaChecks: row.orca_checks ?? 0
+          }
+          const next = decide(batch)
+          if (Number.isFinite(next) && next !== batch.nextCheck) {
+            update.run(next, batch.id)
+            updated.push({ id: batch.id, previous: batch.nextCheck, next })
+          }
+        }
+        return updated
+      })
     },
     lateBatches(route, automationId, now) {
       return db.prepare(`SELECT b.id,m.message_id,MIN(COALESCE(m.queued_at_ms,b.coverage_from_ms),b.coverage_from_ms) AS 'from'
@@ -628,10 +694,10 @@ export function openState(directory, writable = false, acquireLock = writable) {
       return topics.some((topic) => select.get(topic, at - FOLLOW_TOPIC_MS) !== undefined)
     },
     failVerification(route, event, ambiguous, nextCheck, orcaResult) {
-      transaction(db, () => {
+      return transaction(db, () => {
         const { verification_id: id } = db.prepare('SELECT verification_id FROM messages WHERE route = ? AND key = ?')
-          .get(route, messageKey(event))
-        if (!id) return
+          .get(route, messageKey(event)) ?? {}
+        if (!id) return null
         db.prepare("UPDATE messages SET status = 'unconfirmed' WHERE verification_id = ? AND status = 'processing'").run(id)
         db.prepare(`UPDATE verification_batches SET status = ?, next_check_ms = ?,
           review_until_ms=CASE WHEN ? AND resent=1 THEN ? ELSE NULL END WHERE id=?`)
@@ -639,6 +705,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
         if (orcaResult) db.prepare(`UPDATE verification_batches
           SET orca_request_id=COALESCE(?,orca_request_id), orca_input=CASE WHEN ? THEN orca_input END WHERE id=?`)
           .run(orcaResult.request_id ?? orcaResult.requestId ?? null, Number(ambiguous), id)
+        return id
       })
     },
     beginNotice(now, limit, route, expiry, id, payload, automationId) {

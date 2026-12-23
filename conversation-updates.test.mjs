@@ -213,8 +213,11 @@ test('recovery verifies a frozen mixed batch by request ID while new replies for
   await assert.rejects(h.flushAt(2000), /interrupted/)
   h.restart()
   h.admit(...original, event('after'))
+  // The newer reply waits behind the interrupted earlier batch in the same thread.
   await h.flushAt(62_000)
+  assert.equal(sent.length, 1)
   await h.verify()
+  await h.flushAt(62_000)
   h.restart()
   await h.verify()
   assert.deepEqual(verified, ['fixture-request'])

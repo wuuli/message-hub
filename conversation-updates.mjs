@@ -8,7 +8,42 @@ const urgentWaitMs = 2000
 // (in particular document comments) on their own debounce policy.
 export function conversationId({ source, kind, conversation }) {
   if (!urgent.has(kind) && !updates.has(kind) && kind !== 'bot_topic_reply') return
+  if (!conversation?.id) return
   return JSON.stringify([source, conversation.kind, conversation.parent, conversation.id])
+}
+
+// Keys that must wait behind an earlier unsettled batch on the same route.
+// System notices (such as login_expired or channel_*) return an empty list so they
+// neither block nor get blocked by conversation traffic.
+export function deliveryOrderKeys(message) {
+  const { source, kind, conversation } = message
+  const primary = conversationId(message)
+  if (primary) {
+    const keys = [primary]
+    if (conversation.kind === 'thread' && message.thread && message.root && message.root !== message.thread) {
+      keys.push(JSON.stringify([source, 'thread', conversation.parent, message.root]))
+    }
+    return keys
+  }
+  if (kind === 'bot_doc_comment' && conversation?.parent && conversation?.id) {
+    return [JSON.stringify([source, 'doc_comment', conversation.parent, conversation.id])]
+  }
+  if (kind === 'bot_card_action' && conversation?.id && message.card?.card_message_id) {
+    return [JSON.stringify([source, 'bot_card_action', conversation.parent, conversation.id, message.card.card_message_id])]
+  }
+  return []
+}
+
+// Keys blocked by an unsettled earlier message, including replies rooted at a pending group or thread message.
+export function blockingOrderKeys(message) {
+  const keys = deliveryOrderKeys(message)
+  const chatId = message.conversation?.kind === 'group' ? message.conversation.id :
+    message.conversation?.kind === 'thread' ? message.conversation.parent : null
+  if (keys.length && chatId && message.id) {
+    const replyKey = JSON.stringify([message.source, 'thread', chatId, message.id])
+    if (!keys.includes(replyKey)) keys.push(replyKey)
+  }
+  return keys
 }
 
 export function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages, conversationMs }, account) {
@@ -24,6 +59,7 @@ export function pendingBatches(rows, { quietMs, maxWaitMs, maxMessages, conversa
   for (const group of groups.values()) {
     const { rows } = group
     const batch = rows.slice(0, maxMessages)
+    group.orderKeys = [...new Set(rows.flatMap(({ message }) => deliveryOrderKeys(message)))]
     group.update = batch.every(({ message }) => updates.has(message.kind))
     group.deferred = rows.some(({ deferred }) => deferred)
     const first = rows[0].queuedAt
