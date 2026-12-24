@@ -14,7 +14,7 @@ export const SNAPSHOT_FILE = 'subscriptions-snapshot.json'
 
 export const SUBSCRIPTION_KINDS = ['chat', 'thread', 'doc']
 export const DELIVERY_MODES = ['inbox_wake', 'direct_handoff']
-export const NOTIFY_TYPES = ['handoff', 'status']
+export const NOTIFY_TYPES = ['handoff', 'question', 'status']
 export const ACTIVE_STATUSES = ['active', 'paused']
 export const RETIRED_STATUSES = [
   'expired',
@@ -53,7 +53,7 @@ const SUBSCRIPTIONS_V2_COLUMNS = `
   delivery_chat TEXT,
   delivery_item INTEGER,
   notify_type TEXT NOT NULL DEFAULT 'handoff'
-    CHECK (notify_type IN ('handoff', 'status')),
+    CHECK (notify_type IN ('handoff', 'question', 'status')),
   extra_note TEXT,
   status TEXT NOT NULL DEFAULT 'active'
     CHECK (status IN (
@@ -146,6 +146,46 @@ export function migrateSubscriptionSchema(db) {
         }
       } else {
         db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('subscriptions', ?)").run(nextSeq)
+      }
+    }
+  } else {
+    const tableSql = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()?.sql ?? ''
+    if (tableSql && !tableSql.includes("'question'")) {
+      const oldSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()?.seq ?? 0
+      db.exec(`
+        CREATE TABLE subscriptions_v2 (${SUBSCRIPTIONS_V2_COLUMNS});
+        INSERT INTO subscriptions_v2 (
+          id, legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
+          types, started_at, cursor, expires_at, note,
+          delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
+          status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
+          item_closed_since, consecutive_doc_errors, first_doc_error_at,
+          consecutive_delivery_errors, first_delivery_error_at,
+          last_error, last_error_kind, retired_at, retired_reason
+        )
+        SELECT
+          id, legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
+          types, started_at, cursor, expires_at, note,
+          delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
+          status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
+          item_closed_since, consecutive_doc_errors, first_doc_error_at,
+          consecutive_delivery_errors, first_delivery_error_at,
+          last_error, last_error_kind, retired_at, retired_reason
+        FROM subscriptions;
+        DROP TABLE subscriptions;
+        ALTER TABLE subscriptions_v2 RENAME TO subscriptions;
+      `)
+      const maxId = db.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM subscriptions').get()?.max_id ?? 0
+      const nextSeq = Math.max(oldSeq, maxId)
+      if (nextSeq > 0) {
+        const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()
+        if (seqRow) {
+          if (seqRow.seq < nextSeq) {
+            db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'subscriptions'").run(nextSeq)
+          }
+        } else {
+          db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('subscriptions', ?)").run(nextSeq)
+        }
       }
     }
   }
@@ -1028,8 +1068,52 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         nextPollAt: row.next_poll_at
       }
     },
-    listDueDocSubscriptions(now = Date.now()) {
+    getDocSubscription(idOrLegacy) {
+      if (!v2 || !hasDocTable || idOrLegacy == null) return null
+      const raw = String(idOrLegacy).trim()
+      const isNumeric = /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw))
+      const sql = `
+        SELECT s.*, COALESCE(a.bot, s.bot_name) AS bot,
+          d.doc_token, d.doc_type, d.wiki_token, d.doc_url, d.doc_title, d.sheet_id,
+          d.filter_json, d.include_fields_json,
+          d.seen_comment_ids_json, d.seen_reply_ids_json,
+          d.reply_edit_snapshot_json, d.doc_snapshot_json, d.share_snapshot_json,
+          d.body_revision_state_json, d.reaction_snapshot_json, d.cell_snapshot_json,
+          d.next_poll_at
+        FROM subscriptions s
+        JOIN doc_subscription_state d ON d.subscription_id = s.id
+        LEFT JOIN subscription_automations a USING (bot_id)
+        WHERE s.kind = 'doc' AND ${isNumeric ? 's.id = ?' : 'UPPER(s.legacy_id) = UPPER(?)'}
+      `
+      const row = db.prepare(sql).get(isNumeric ? Number(raw) : raw)
+      if (!row) return null
+      return {
+        ...hydrate(row),
+        docState: {
+          docToken: row.doc_token,
+          docType: row.doc_type,
+          wikiToken: row.wiki_token,
+          docUrl: row.doc_url,
+          docTitle: row.doc_title,
+          sheetId: row.sheet_id,
+          filter: parseJsonSafe(row.filter_json, {}),
+          includeFields: parseJsonSafe(row.include_fields_json, null),
+          seenCommentIds: parseJsonSafe(row.seen_comment_ids_json, []),
+          seenReplyIds: parseJsonSafe(row.seen_reply_ids_json, []),
+          replyEditSnapshot: parseJsonSafe(row.reply_edit_snapshot_json, null),
+          docSnapshot: parseJsonSafe(row.doc_snapshot_json, null),
+          shareSnapshot: parseJsonSafe(row.share_snapshot_json, null),
+          bodyRevisionState: parseJsonSafe(row.body_revision_state_json, null),
+          reactionSnapshot: parseJsonSafe(row.reaction_snapshot_json, null),
+          cellSnapshot: parseJsonSafe(row.cell_snapshot_json, null),
+          nextPollAt: row.next_poll_at
+        }
+      }
+    },
+    listDueDocSubscriptions(now = Date.now(), { ignoreBackoff = false } = {}) {
       if (!v2 || !hasDocTable) return []
+      const backoffClause = ignoreBackoff ? '' : 'AND d.next_poll_at <= ?'
+      const params = ignoreBackoff ? [now] : [now, now]
       return db.prepare(`
         SELECT s.*, COALESCE(a.bot, s.bot_name) AS bot,
           d.doc_token, d.doc_type, d.wiki_token, d.doc_url, d.doc_title, d.sheet_id,
@@ -1044,9 +1128,233 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         WHERE s.kind = 'doc'
           AND s.status = 'active'
           AND (s.expires_at IS NULL OR s.expires_at > ?)
-          AND d.next_poll_at <= ?
+          ${backoffClause}
         ORDER BY s.id
-      `).all(now, now).map((row) => ({
+      `).all(...params).map((row) => ({
+        ...hydrate(row),
+        docState: {
+          docToken: row.doc_token,
+          docType: row.doc_type,
+          wikiToken: row.wiki_token,
+          docUrl: row.doc_url,
+          docTitle: row.doc_title,
+          sheetId: row.sheet_id,
+          filter: parseJsonSafe(row.filter_json, {}),
+          includeFields: parseJsonSafe(row.include_fields_json, null),
+          seenCommentIds: parseJsonSafe(row.seen_comment_ids_json, []),
+          seenReplyIds: parseJsonSafe(row.seen_reply_ids_json, []),
+          replyEditSnapshot: parseJsonSafe(row.reply_edit_snapshot_json, null),
+          docSnapshot: parseJsonSafe(row.doc_snapshot_json, null),
+          shareSnapshot: parseJsonSafe(row.share_snapshot_json, null),
+          bodyRevisionState: parseJsonSafe(row.body_revision_state_json, null),
+          reactionSnapshot: parseJsonSafe(row.reaction_snapshot_json, null),
+          cellSnapshot: parseJsonSafe(row.cell_snapshot_json, null),
+          nextPollAt: row.next_poll_at
+        }
+      }))
+    },
+    importDocRecord(spec, now = Date.now(), { syncCursors = false, actor = 'import', skipSnapshot = true } = {}) {
+      if (!v2 || !hasDocTable) throw new InputError('当前状态库不支持文档订阅导入。')
+      const {
+        botId,
+        botName = null,
+        legacyId = null,
+        target,
+        types = ['doc_comment', 'doc_reply'],
+        expiresAt = null,
+        note = '',
+        deliveryMode = 'direct_handoff',
+        deliveryOn = null,
+        deliveryChat = spec.deliveryItem == null && spec.deliveryChat === undefined ? 'home' : (spec.deliveryChat ?? null),
+        deliveryItem = null,
+        notifyType = 'handoff',
+        extraNote = null,
+        status = 'active',
+        createdAt = now,
+        updatedAt = now,
+        lastCheckedAt = null,
+        lastDeliveredAt = null,
+        lastActivityAt = Math.max(createdAt, lastDeliveredAt ?? 0),
+        lastError = null,
+        retiredAt = null,
+        retiredReason = null,
+        doc
+      } = spec
+
+      validateRouting({ kind: 'doc', deliveryMode, deliveryOn, deliveryChat, deliveryItem, notifyType })
+      if (!doc || !doc.docToken) throw new InputError('导入文档订阅缺少 docToken。')
+      if (!ALL_STATUSES.includes(status)) throw new InputError(`不支持的导入状态：${status}。`)
+
+      const result = write(() => {
+        let existing = null
+        if (legacyId) {
+          existing = db.prepare('SELECT * FROM subscriptions WHERE UPPER(legacy_id) = UPPER(?)').get(legacyId)
+        }
+        if (!existing && ACTIVE_STATUSES.includes(status)) {
+          existing = db.prepare(`
+            SELECT * FROM subscriptions
+            WHERE bot_id = ? AND kind = 'doc' AND target = ?
+              AND COALESCE(delivery_on, '') = COALESCE(?, '')
+              AND COALESCE(delivery_chat, '') = COALESCE(?, '')
+              AND COALESCE(delivery_item, -1) = COALESCE(?, -1)
+              AND status IN ('active', 'paused')
+          `).get(botId, target, deliveryOn, deliveryChat, deliveryItem)
+        }
+
+        if (existing) {
+          if (!syncCursors) {
+            return { action: 'skipped', id: existing.id, reason: 'already_exists' }
+          }
+          const currentDoc = db.prepare('SELECT * FROM doc_subscription_state WHERE subscription_id = ?').get(existing.id)
+          const mergeIds = (left, right) => {
+            const out = []
+            const seen = new Set()
+            for (const item of [...(left ?? []), ...(right ?? [])]) {
+              const s = String(item ?? '')
+              if (!s || seen.has(s)) continue
+              seen.add(s)
+              out.push(s)
+            }
+            return out
+          }
+          const mergedSeenComments = mergeIds(parseJsonSafe(currentDoc?.seen_comment_ids_json, []), doc.seenCommentIds)
+          const mergedSeenReplies = mergeIds(parseJsonSafe(currentDoc?.seen_reply_ids_json, []), doc.seenReplyIds)
+          const pickSnap = (incoming, currentRaw) =>
+            incoming !== undefined && incoming !== null ? JSON.stringify(incoming) : (currentRaw ?? null)
+
+          if (currentDoc) {
+            db.prepare(`
+              UPDATE doc_subscription_state SET
+                wiki_token = COALESCE(wiki_token, ?),
+                sheet_id = COALESCE(sheet_id, ?),
+                seen_comment_ids_json = ?,
+                seen_reply_ids_json = ?,
+                reply_edit_snapshot_json = ?,
+                doc_snapshot_json = ?,
+                share_snapshot_json = ?,
+                body_revision_state_json = ?,
+                reaction_snapshot_json = ?,
+                cell_snapshot_json = ?
+              WHERE subscription_id = ?
+            `).run(
+              doc.wikiToken ?? null,
+              doc.sheetId ?? null,
+              JSON.stringify(mergedSeenComments),
+              JSON.stringify(mergedSeenReplies),
+              pickSnap(doc.replyEditSnapshot, currentDoc.reply_edit_snapshot_json),
+              pickSnap(doc.docSnapshot, currentDoc.doc_snapshot_json),
+              pickSnap(doc.shareSnapshot, currentDoc.share_snapshot_json),
+              pickSnap(doc.bodyRevisionState, currentDoc.body_revision_state_json),
+              pickSnap(doc.reactionSnapshot, currentDoc.reaction_snapshot_json),
+              pickSnap(doc.cellSnapshot, currentDoc.cell_snapshot_json),
+              existing.id
+            )
+          } else {
+            upsertDocStateInTx(existing.id, doc, { preserveExisting: false })
+          }
+
+          db.prepare(`
+            UPDATE subscriptions SET
+              bot_name = COALESCE(bot_name, ?),
+              last_checked_at = CASE WHEN ? IS NOT NULL THEN MAX(COALESCE(last_checked_at, 0), ?) ELSE last_checked_at END,
+              last_delivered_at = CASE WHEN ? IS NOT NULL THEN MAX(COALESCE(last_delivered_at, 0), ?) ELSE last_delivered_at END,
+              last_activity_at = MAX(last_activity_at, COALESCE(?, 0)),
+              updated_at = ?
+            WHERE id = ?
+          `).run(
+            botName ?? registered(botId)?.bot ?? null,
+            lastCheckedAt, lastCheckedAt,
+            lastDeliveredAt, lastDeliveredAt,
+            lastDeliveredAt,
+            now,
+            existing.id
+          )
+          writeAudit({
+            atMs: now,
+            subscriptionId: existing.id,
+            legacyId: existing.legacy_id ?? legacyId,
+            botId: existing.bot_id,
+            kind: 'doc',
+            target: existing.target,
+            action: 'migrated',
+            actor,
+            detail: {
+              syncCursors: true,
+              seenComments: mergedSeenComments.length,
+              seenReplies: mergedSeenReplies.length
+            }
+          })
+          return { action: 'synced', id: existing.id }
+        }
+
+        const resolvedBotName = botName ?? registered(botId)?.bot ?? null
+        let insertedId
+        try {
+          insertedId = db.prepare(`
+            INSERT INTO subscriptions (
+              legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
+              types, started_at, cursor, expires_at, note,
+              delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
+              status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
+              last_error, retired_at, retired_reason
+            ) VALUES (?, ?, ?, 'doc', ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+          `).get(
+            legacyId, botId, resolvedBotName, target,
+            JSON.stringify(types), createdAt, lastCheckedAt ?? createdAt, expiresAt, note,
+            deliveryMode, deliveryOn, deliveryChat, deliveryItem, notifyType, extraNote,
+            status, createdAt, updatedAt, lastCheckedAt, lastDeliveredAt, lastActivityAt,
+            lastError, retiredAt, retiredReason
+          ).id
+        } catch (error) {
+          if (isUniqueConstraintError(error)) {
+            throw new InputError('导入记录与已有订阅的目标或编号冲突。')
+          }
+          throw error
+        }
+        upsertDocStateInTx(insertedId, doc, { preserveExisting: false })
+        writeAudit({
+          atMs: now,
+          subscriptionId: insertedId,
+          legacyId,
+          botId,
+          kind: 'doc',
+          target,
+          action: 'migrated',
+          actor,
+          detail: {
+            status,
+            deliveryMode,
+            deliveryOn,
+            deliveryChat,
+            deliveryItem,
+            permanent: expiresAt == null
+          }
+        })
+        return { action: 'inserted', id: insertedId }
+      })
+
+      if (!skipSnapshot && result.action !== 'skipped') writeSnapshot(now)
+      return result
+    },
+    exportDocRecords({ includeInactive = true } = {}) {
+      if (!v2 || !hasDocTable) return []
+      const statusClause = includeInactive ? '' : "AND s.status IN ('active', 'paused')"
+      return db.prepare(`
+        SELECT s.*, COALESCE(a.bot, s.bot_name) AS bot,
+          d.doc_token, d.doc_type, d.wiki_token, d.doc_url, d.doc_title, d.sheet_id,
+          d.filter_json, d.include_fields_json,
+          d.seen_comment_ids_json, d.seen_reply_ids_json,
+          d.reply_edit_snapshot_json, d.doc_snapshot_json, d.share_snapshot_json,
+          d.body_revision_state_json, d.reaction_snapshot_json, d.cell_snapshot_json,
+          d.next_poll_at
+        FROM subscriptions s
+        JOIN doc_subscription_state d ON d.subscription_id = s.id
+        LEFT JOIN subscription_automations a USING (bot_id)
+        WHERE s.kind = 'doc'
+          ${statusClause}
+        ORDER BY s.id
+      `).all().map((row) => ({
         ...hydrate(row),
         docState: {
           docToken: row.doc_token,

@@ -1,6 +1,10 @@
 import { createLarkSource } from './sources/lark-cli/index.mjs'
 import { connectionCheck } from './sources/lark-bot/index.mjs'
+import { buildDocBaseline } from './sources/lark-cli/doc-comments.mjs'
 import { inboxWaker } from './wakers/orca-inbox/index.mjs'
+import { createDirectWaker } from './wakers/orca-direct/index.mjs'
+import { runDocPollCycle } from './doc-poll.mjs'
+import { exportDocSubs, importDocSubs } from './doc-migration.mjs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -133,6 +137,7 @@ async function status(state, config, signal, print, larkClient) {
 export async function executeOperation(args, { root, signal, print = console.log,
   larkClient = (config, signal) => createLark({ entry: findLarkEntry(config.entry), profile: config.profile, signal, bot: Boolean(config.botSource) }),
   orcaClient = (config, signal) => createSubscriptionOrca({ entry: findOrcaEntry(config.orcaEntry), signal }),
+  directWakerClient = (config, signal) => createDirectWaker({ entry: findOrcaEntry(config.orcaEntry), signal }),
   sendOptions, mcp = false }) {
   const { command } = args
   const stateDirectory = join(root, '.bridge')
@@ -211,7 +216,8 @@ export async function executeOperation(args, { root, signal, print = console.log
     if (hasMore) print('还有其他候选，请缩小群名关键词。')
     return
   }
-  if (['wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox'].includes(command)) {
+  if (['wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox',
+    'doc-poll', 'import-doc-subs', 'export-doc-subs'].includes(command)) {
     const config = configure(readLocalConfig(root) ?? {})
     if (config.botSource) throw new InputError('机器人来源不支持轮询订阅。')
     const actor = mcp ? 'mcp' : 'cli'
@@ -346,6 +352,104 @@ export async function executeOperation(args, { root, signal, print = console.log
       return
     }
 
+    if (command === 'doc-poll') {
+      const state = openState(stateDirectory, !args.dryRun, false)
+      try {
+        if (!state) {
+          const empty = {
+            ok: true,
+            checkedAt: isoTime(Date.now()),
+            dryRun: Boolean(args.dryRun),
+            totalActiveDocSubs: 0,
+            polledCount: 0,
+            authFailure: null,
+            results: []
+          }
+          if (args.json) print(JSON.stringify(empty, null, 2))
+          else print('文档轮询完成：暂无有效文档订阅。')
+          return 0
+        }
+        const lark = larkClient(config, signal)
+        const directWaker = args.dryRun ? null : directWakerClient(config, signal)
+        const report = await runDocPollCycle({
+          state,
+          lark,
+          directWaker,
+          config,
+          signal,
+          subSelector: args.subId ?? null,
+          dryRun: Boolean(args.dryRun),
+          manual: true,
+          actor
+        })
+        if (args.json) {
+          print(JSON.stringify(report, null, 2))
+        } else {
+          const mode = args.dryRun ? '（演练）' : ''
+          const delivered = report.results.filter(({ status: st }) => st === 'delivered').length
+          const dryMatched = report.results.filter(({ status: st }) => st === 'dry_run_match').length
+          const failed = report.results.filter(({ status: st }) => st === 'delivery_failed' || st === 'read_error').length
+          if (report.authFailure) {
+            print(`文档轮询${mode}因飞书鉴权异常中止：${report.authFailure.error}`)
+          } else {
+            print(`文档轮询${mode}完成：共检查 ${report.polledCount} 条，${args.dryRun ? `命中 ${dryMatched}` : `投递 ${delivered}`}，失败 ${failed}。`)
+          }
+        }
+        return report.authFailure ? 2 : 0
+      } finally {
+        state?.close()
+      }
+    }
+
+    if (command === 'import-doc-subs') {
+      const state = openState(stateDirectory, !args.dryRun, false)
+      try {
+        let orca = null
+        try { orca = orcaClient(config, signal) } catch { orca = null }
+        const report = await importDocSubs({
+          store: state?.subscriptions ?? null,
+          fromDir: args.from,
+          orca,
+          includeInactive: Boolean(args.includeInactive),
+          syncCursors: Boolean(args.syncCursors),
+          dryRun: Boolean(args.dryRun),
+          now: Date.now(),
+          actor: mcp ? 'mcp' : 'import',
+          silentWarnDays: config.subscriptionGc.silentWarnDays
+        })
+        if (args.json) {
+          print(JSON.stringify(report, null, 2))
+        } else {
+          const mode = args.dryRun ? '（演练）' : ''
+          print(`文档订阅导入${mode}完成：扫描 ${report.scanned}，符合 ${report.eligible}，新增 ${report.inserted}，同步 ${report.synced}，跳过 ${report.skippedExisting}，非活跃跳过 ${report.skippedInactive}，错误 ${report.errors}。`)
+        }
+        return report.ok ? 0 : 1
+      } finally {
+        state?.close()
+      }
+    }
+
+    if (command === 'export-doc-subs') {
+      const state = openState(stateDirectory, false, false)
+      try {
+        const report = exportDocSubs({
+          store: state?.subscriptions ?? null,
+          toDir: args.to,
+          includeInactive: Boolean(args.includeInactive),
+          dryRun: Boolean(args.dryRun)
+        })
+        if (args.json) {
+          print(JSON.stringify(report, null, 2))
+        } else {
+          const mode = args.dryRun ? '（演练）' : ''
+          print(`文档订阅导出${mode}完成：共导出 ${report.exported} 条至 ${report.toDir}。`)
+        }
+        return 0
+      } finally {
+        state?.close()
+      }
+    }
+
     if (command === 'sub') {
       const looksDoc = Boolean(args.isDocFlag || isDocInput(args.target, args.docType))
       const botUuid = extractBotUuid(args.bot)
@@ -384,9 +488,35 @@ export async function executeOperation(args, { root, signal, print = console.log
           ? { ...(args.docFilter ?? {}), ...(args.noBaseline ? { noBaseline: true } : {}) }
           : null
         const types = resolveSubscriptionTypes(target.kind, args.types, docFilter ?? {})
-        const doc = target.kind === 'doc'
+        let doc = target.kind === 'doc'
           ? { ...target.doc, filter: docFilter ?? {}, includeFields: args.includeFields ?? null }
           : null
+        let lastCheckedAt = null
+        if (target.kind === 'doc' && !args.noBaseline) {
+          if (lark && typeof lark.run === 'function') {
+            try {
+              const runLark = (cmdArgs, opts = {}) =>
+                lark.run(opts.operation ?? 'doc.baseline', cmdArgs, { signal: opts.signal ?? signal, timeoutMs: opts.timeoutMs })
+              const baseline = await buildDocBaseline({ docState: doc }, { runLark, nowMs: now, signal })
+              doc = {
+                ...doc,
+                seenCommentIds: baseline.seenCommentIds ?? [],
+                seenReplyIds: baseline.seenReplyIds ?? [],
+                replyEditSnapshot: baseline.replyEditSnapshot ?? null,
+                docSnapshot: baseline.docSnapshot ?? null,
+                shareSnapshot: baseline.shareSnapshot ?? null,
+                bodyRevisionState: baseline.bodyRevisionState ?? null,
+                reactionSnapshot: baseline.reactionSnapshot ?? null,
+                cellSnapshot: baseline.cellSnapshot ?? null
+              }
+              lastCheckedAt = now
+            } catch {
+              doc = { ...doc, filter: { ...(doc.filter ?? {}), baselinePending: true } }
+            }
+          } else {
+            doc = { ...doc, filter: { ...(doc.filter ?? {}), baselinePending: true } }
+          }
+        }
         const id = store.add(bot.id, {
           ...target,
           botName: bot.name,
@@ -401,6 +531,7 @@ export async function executeOperation(args, { root, signal, print = console.log
           deliveryItem: args.deliveryItem ?? null,
           notifyType: args.notifyType ?? 'handoff',
           extraNote: args.extraNote ?? null,
+          lastCheckedAt,
           doc
         }, now, { actor })
         if (args.json) {

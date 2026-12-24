@@ -127,7 +127,7 @@ export function spawnLark(entry, args, stdin = 'ignore') {
   })
 }
 
-function execute(entry, args, signal) {
+function execute(entry, args, signal, timeoutMs = SEARCH_LIMITS.timeoutMs) {
   signal.throwIfAborted()
   return new Promise((resolveResult, reject) => {
     const child = spawnLark(entry, args)
@@ -138,7 +138,7 @@ function execute(entry, args, signal) {
       terminate(child)
     }
     const onAbort = () => stop(signal.reason)
-    const timer = setTimeout(() => stop(new LarkError('lark-cli 查询超时。', 'transient', 'timeout')), SEARCH_LIMITS.timeoutMs)
+    const timer = setTimeout(() => stop(new LarkError('lark-cli 查询超时。', 'transient', 'timeout')), timeoutMs)
     signal.addEventListener('abort', onAbort, { once: true })
 
     function capture(stream, limit) {
@@ -178,16 +178,31 @@ function parseJson(buffer) {
 function parseReply({ code, stdout, stderr }) {
   const reply = parseJson(stdout)
   if (code === 0 && reply && reply.ok !== false) return reply
-  const problem = reply?.error ?? parseJson(stderr)?.error
+  const stderrJson = parseJson(stderr)
+  const problem = reply?.error ?? stderrJson?.error
+  const detailText = String(problem?.message ?? reply?.msg ?? stderr?.toString('utf8') ?? '')
+    .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+    .trim()
+    .slice(0, 300)
+  const httpStatus = Number(problem?.http_status ?? reply?.http_status ?? stderrJson?.http_status)
   if (problem?.type === 'authentication' || problem?.subtype === 'user_unauthorized') {
-    throw new LarkError('飞书用户登录失效，请由 当前用户重新登录。', 'auth')
+    const error = new LarkError('飞书用户登录失效，请由 当前用户重新登录。', 'auth')
+    if (Number.isSafeInteger(problem?.code)) error.upstreamCode = problem.code
+    if (detailText) error.detail = detailText
+    throw error
   }
   if (SERVER_REFUSALS.has(problem?.subtype)) {
-    throw new LarkError('飞书用户授权缺少只读权限，请由 当前用户检查。', 'permissions')
+    const error = new LarkError('飞书用户授权缺少只读权限，请由 当前用户检查。', 'permissions')
+    if (Number.isSafeInteger(problem?.code)) error.upstreamCode = problem.code
+    if (detailText) error.detail = detailText
+    throw error
   }
   const kind = ['network', 'rate_limit', 'api', 'timeout'].includes(problem?.type) ? problem.type : 'invalid_reply'
   const error = new LarkError('lark-cli 查询失败或返回无法识别的结果。', kind === 'invalid_reply' ? 'invalid' : 'transient', kind)
   if (Number.isSafeInteger(problem?.code)) error.upstreamCode = problem.code
+  else if (Number.isSafeInteger(reply?.code) && reply.code !== 0) error.upstreamCode = reply.code
+  if (Number.isSafeInteger(httpStatus) && httpStatus > 0) error.httpStatus = httpStatus
+  if (detailText) error.detail = detailText
   throw error
 }
 
@@ -233,13 +248,15 @@ function readPage(reply, pageToken, identity = 'user') {
 export function createLark({ entry, profile, signal, invoke = execute, now = Date.now, log, bot = false }) {
   const identity = bot ? 'bot' : 'user'
   const failures = new Map()
-  async function command(operation, args, requestSignal = signal) {
+  async function command(operation, args, requestSignal = signal, timeoutMs = undefined) {
     const globalArgs = profile ? ['--profile', profile] : []
     const started = performance.now()
     let result
     let failure
     try {
-      result = await invoke(entry, [...globalArgs, ...args], requestSignal)
+      result = timeoutMs === undefined
+        ? await invoke(entry, [...globalArgs, ...args], requestSignal)
+        : await invoke(entry, [...globalArgs, ...args], requestSignal, timeoutMs)
       return parseReply(result)
     } catch (error) {
       failure = error
@@ -293,6 +310,37 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
     async query(operation, method, path, { params = {}, data, jq }, requestSignal = signal) {
       return command(operation, ['api', method, path, '--as', identity, '--params', JSON.stringify(params),
         ...(data ? ['--data', JSON.stringify(data)] : []), '--jq', jq], requestSignal)
+    },
+    async run(operation, args, { signal: requestSignal = signal, timeoutMs } = {}) {
+      return command(operation, args, requestSignal, timeoutMs)
+    },
+    async resolveWikiNode(wikiToken, requestSignal = signal) {
+      const reply = await command('wiki.node', [
+        'wiki', '+node-get', '--as', 'user', '--node-token', String(wikiToken)
+      ], requestSignal)
+      const node = reply?.data?.node ?? reply?.data
+      if (!node?.obj_token) return null
+      return {
+        docToken: String(node.obj_token),
+        docType: typeof node.obj_type === 'string' ? node.obj_type : null,
+        docTitle: typeof node.title === 'string' && node.title.trim() ? node.title.trim() : null
+      }
+    },
+    async docMeta(docToken, docType, requestSignal = signal) {
+      const reply = await command('drive.meta', [
+        'drive', 'metas', 'batch_query', '--as', 'user', '--data',
+        JSON.stringify({ request_docs: [{ doc_token: String(docToken), doc_type: String(docType) }], with_url: true })
+      ], requestSignal)
+      const meta = reply?.data?.metas?.[0]
+      if (!meta?.doc_token) return null
+      return {
+        docToken: String(meta.doc_token),
+        docType: typeof meta.doc_type === 'string' ? meta.doc_type : docType,
+        title: typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : null,
+        url: typeof meta.url === 'string' && meta.url.trim() ? meta.url.trim() : null,
+        latestModifyTime: Number(meta.latest_modify_time || 0) || null,
+        latestModifyUser: typeof meta.latest_modify_user === 'string' ? meta.latest_modify_user : null
+      }
     },
     identity,
     async eventStatus(requestSignal) {

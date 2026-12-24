@@ -30,6 +30,19 @@ export function sanitizeDocUrl(raw) {
   return `${link.origin}${link.pathname}${query}`
 }
 
+export function extractWikiToken(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const link = URL.parse(raw.trim())
+  if (!link || link.protocol !== 'https:' || !DOC_HOST.test(link.hostname)) return null
+  const segments = link.pathname.split('/').filter(Boolean)
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (segments[i].toLowerCase() === 'wiki' && isDocToken(segments[i + 1])) {
+      return segments[i + 1]
+    }
+  }
+  return null
+}
+
 export function parseDocInput(input, explicitDocType = null) {
   const raw = String(input ?? '').trim()
   if (!raw) throw new InputError('请提供飞书文档链接或文档 token。')
@@ -130,10 +143,15 @@ export async function resolveDocTarget(input, { docType = null, docTitle = null,
     resolvedToken ??= wikiToken
   }
 
-  if (!resolvedTitle && typeof lark?.docMeta === 'function') {
+  let resolvedUrl = parsed.docUrl
+  if ((!resolvedTitle || !URL.parse(String(input ?? '').trim())) && typeof lark?.docMeta === 'function') {
     try {
       const meta = await lark.docMeta(resolvedToken, resolvedType)
-      if (meta?.title) resolvedTitle = String(meta.title).trim()
+      if (!resolvedTitle && meta?.title) resolvedTitle = String(meta.title).trim()
+      if (!wikiToken && meta?.url) {
+        const cleanMetaUrl = sanitizeDocUrl(meta.url)
+        if (cleanMetaUrl) resolvedUrl = cleanMetaUrl
+      }
     } catch {
       // Metadata lookup is best-effort during subscription creation.
     }
@@ -146,7 +164,7 @@ export async function resolveDocTarget(input, { docType = null, docTitle = null,
       docToken: resolvedToken,
       docType: resolvedType,
       wikiToken,
-      docUrl: parsed.docUrl,
+      docUrl: resolvedUrl,
       docTitle: (resolvedTitle || resolvedToken).replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 200),
       sheetId: resolvedSheetId
     }

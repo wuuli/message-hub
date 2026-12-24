@@ -19,21 +19,22 @@ export const ITEM_MISSING_MIN_SPAN_MS = 18 * HOUR_MS
 
 const CLOSED_ITEM_STATUSES = new Set(['done', 'cancelled', 'canceled'])
 const DOC_INACCESSIBLE_CODES = new Set([
-  1061004, 1061007, 1770002, 1254040, 131006, 1062004,
-  230002, 230013, 230027
+  1061004, 1061005, 1061007, 1061045, 1202001, 1202003,
+  1770002, 1770032, 1254040, 131006, 1062004,
+  91403, 91404, 230002, 230013, 230027
 ])
 
-const AUTH_ERROR_RE = /(?:invalid_grant|USER_TOKEN_EXPIRED|user_unauthorized|\b99991668\b|\b99991677\b|\b99991663\b|登录失效|未登录)/i
-const AUTH_SCOPE_RE = /(?:missing_scope|token_scope_insufficient|app_scope_not_applied|缺少只读权限)/i
-const RATE_LIMIT_RE = /(?:rate_limit|too many requests|\b429\b|\b99991400\b)/i
-const DOC_INACCESSIBLE_RE = /(?:\b(?:1061004|1061007|1770002|1254040|131006|1062004|230002|230013|230027)\b|file deleted|doc(?:ument)? not found|node not found|no permission|not in chat|chat dissolved|forbidden)/i
+const AUTH_ERROR_RE = /(?:invalid_grant|USER_TOKEN_EXPIRED|user_unauthorized|\b99991668\b|\b99991677\b|\b99991663\b|token\s*expired|not\s*logged\s*in|login\s*required|needs?_login|re-?login|登录失效|未登录|令牌.*过期|授权.*失效)/i
+const AUTH_SCOPE_RE = /(?:missing_scope|token_scope_insufficient|app_scope_not_applied|\b99991672\b|缺少只读权限)/i
+const RATE_LIMIT_RE = /(?:rate[_ ]?limit|too many requests|\b429\b|\b99991400\b)/i
+const DOC_INACCESSIBLE_RE = /(?:\b(?:1061004|1061005|1061007|1061045|1202001|1202003|1770002|1770032|1254040|131006|1062004|91403|91404|230002|230013|230027)\b|file deleted|doc(?:ument)? not found|node not found|no permission|not in chat|chat dissolved|forbidden)/i
 const DELIVERY_TRANSIENT_RE = /(?:offline|unreachable|ECONNREFUSED|ETIMEDOUT|ECONNRESET|timed?\s*out|runtime.{0,30}(?:restart|unavailable))/i
 const TARGET_GONE_RE = /(?:\b(?:chat|conversation|session)\b.{0,90}\bclosed\b|\bclosed\b.{0,50}\b(?:chat|conversation|session)\b|\bhas no chat chat:[0-9a-f-]+ that takes mail\b|会话已关闭|target bot not found|target chat closed|bot.{0,40}not found|bot_not_found|chat_closed|target_gone)/i
 
 function errorText(error) {
   if (typeof error === 'string') return error
   if (!error || typeof error !== 'object') return String(error ?? '')
-  return [error.message, error.code, error.subtype, error.upstreamCode, error.status, error.reason]
+  return [error.message, error.detail, error.stderr, error.code, error.subtype, error.upstreamCode, error.httpStatus, error.status, error.reason]
     .filter((item) => item != null)
     .join(' ')
 }
@@ -46,7 +47,7 @@ export function classifyDocError(error) {
   const upstreamCode = Number(error?.upstreamCode ?? error?.code)
   const httpStatus = Number(error?.httpStatus ?? error?.status)
   if (error?.kind === 'auth' || AUTH_ERROR_RE.test(text)) return 'auth'
-  if (error?.kind === 'permissions' || AUTH_SCOPE_RE.test(text)) return 'auth_scope'
+  if (error?.kind === 'permissions' || error?.kind === 'auth_scope' || upstreamCode === 99991672 || AUTH_SCOPE_RE.test(text)) return 'auth_scope'
   if (error?.outcome === 'rate_limit' || upstreamCode === 99991400 || httpStatus === 429 || RATE_LIMIT_RE.test(text)) {
     return 'rate_limit'
   }

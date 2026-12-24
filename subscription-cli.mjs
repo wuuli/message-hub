@@ -11,12 +11,16 @@ export const ALL_SUB_TYPES = [...IM_SUB_TYPES, ...DOC_SUB_TYPES]
 
 const STATUS_FILTERS = ['active', 'paused', 'retired', 'all', ...ALL_STATUSES]
 const DURATION_UNITS = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000 }
-const SUB_COMMANDS = ['wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox']
+const SUB_COMMANDS = [
+  'wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox',
+  'doc-poll', 'import-doc-subs', 'export-doc-subs'
+]
 const ISO_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/
 const DATE_RE = /^(\d{4}-\d{2}-\d{2})$/
 const LEGACY_ID_RE = /^SUB-[A-Za-z0-9_-]{1,64}$/i
-const MACHINE_RE = /^[A-Za-z0-9._-]{1,64}$/
+const MACHINE_RE = /^[A-Za-z0-9._ -]{1,64}$/
 const SHEET_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const CELL_RANGE_RE = /^[A-Za-z0-9_!:$-]{1,64}$/
 
 const DOC_BOOL_FLAGS = [
   ['--exclude-ai', '--no-exclude-ai', 'excludeAi'],
@@ -27,7 +31,8 @@ const DOC_BOOL_FLAGS = [
   ['--watch-body-edits', '--no-watch-body-edits', 'watchBodyEdits'],
   ['--watch-body-revisions', '--no-watch-body-revisions', 'watchBodyRevisions'],
   ['--watch-shares', '--no-watch-shares', 'watchShares'],
-  ['--watch-reactions', '--no-watch-reactions', 'watchReactions']
+  ['--watch-reactions', '--no-watch-reactions', 'watchReactions'],
+  ['--watch-cells', '--no-watch-cells', 'watchCells']
 ]
 const DOC_CSV_FLAGS = [
   ['--only-users', 'onlyUsers'],
@@ -143,6 +148,7 @@ export function resolveSubscriptionTypes(kind, explicitTypes, docFilter = {}) {
     if (docFilter?.watchBodyEdits || docFilter?.watchBodyRevisions) defaults.push('doc_body')
     if (docFilter?.watchShares) defaults.push('doc_share')
     if (docFilter?.watchReactions) defaults.push('doc_reaction')
+    if (docFilter?.watchCells) defaults.push('doc_cell')
     return defaults
   }
   if (explicitTypes) {
@@ -156,14 +162,17 @@ export function resolveSubscriptionTypes(kind, explicitTypes, docFilter = {}) {
 
 export const subscriptionUsage = `
   node cli.mjs wake <自动化 UUID> [--bot 名称或ID]
-  node cli.mjs sub (<群/话题/文档链接或编号> | --doc <文档链接或token>) [--until <时长|YYYY-MM-DD|ISO|none>] [--types 类型,...] [--note 备注] [--bot 名称或ID] [--item 事项号] [--chat home|UUID] [--on 机器] [--notify-type handoff|status] [--extra-note 附注] [--doc-type 类型] [--doc-title 标题] [--sheet-id 表ID] [--no-baseline] [--json]
+  node cli.mjs sub (<群/话题/文档链接或编号> | --doc <文档链接或token>) [--until <时长|YYYY-MM-DD|ISO|none>] [--types 类型,...] [--note 备注] [--bot 名称或ID] [--item 事项号] [--chat home|UUID] [--on 机器] [--notify-type handoff|question|status] [--extra-note 附注] [--doc-type 类型] [--doc-title 标题] [--sheet-id 表ID] [--no-baseline] [--json]
   node cli.mjs sub-show <订阅ID或SUB编号> [--bot 名称或ID | --all-bots] [--json]
-  node cli.mjs sub-update <订阅ID或SUB编号> [--until <时长|YYYY-MM-DD|ISO|none>] [--touch] [--note 备注] [--types 类型,...] [--item 事项号 | --clear-item] [--chat home|UUID] [--on 机器 | --clear-on] [--notify-type handoff|status] [--extra-note 附注] [--bot 名称或ID] [--json]
+  node cli.mjs sub-update <订阅ID或SUB编号> [--until <时长|YYYY-MM-DD|ISO|none>] [--touch] [--note 备注] [--types 类型,...] [--item 事项号 | --clear-item] [--chat home|UUID] [--on 机器 | --clear-on] [--notify-type handoff|question|status] [--extra-note 附注] [--bot 名称或ID] [--json]
   node cli.mjs sub-pause <订阅ID或SUB编号> [--bot 名称或ID] [--json]
   node cli.mjs sub-resume <订阅ID或SUB编号> [--until <时长|YYYY-MM-DD|ISO|none>] [--note 备注] [--clear-item] [--bot 名称或ID] [--json]
   node cli.mjs unsub <订阅ID或SUB编号> [--bot 名称或ID] [--json]
   node cli.mjs subs [--bot 名称或ID | --all-bots] [--kind chat|thread|doc] [--status active|paused|retired|all|...] [--doc 文档链接或token] [--item 事项号] [--json]
   node cli.mjs gc [--dry-run | --apply] [--purge-days 天数] [--silent-days 天数] [--json]
+  node cli.mjs doc-poll [--id <订阅ID或SUB编号>] [--dry-run] [--json]
+  node cli.mjs import-doc-subs --from <旧目录> [--include-inactive] [--sync-cursors] [--dry-run] [--json]
+  node cli.mjs export-doc-subs --to <导出目录> [--include-inactive | --active-only] [--dry-run] [--json]
   node cli.mjs inbox [--bot 名称或ID]`
 
 function takeValue(tail, index, allowEmpty = false) {
@@ -324,6 +333,72 @@ export function parseSubscriptionArgs(args, now = Date.now()) {
     return { command, dryRun, purgeDays, silentDays, json }
   }
 
+  if (command === 'doc-poll') {
+    const seen = new Set()
+    let subId = null
+    let dryRun = false
+    let json = false
+    for (let i = 0; i < tail.length; i += 1) {
+      const flag = tail[i]
+      if (seen.has(flag)) invalid()
+      seen.add(flag)
+      if (flag === '--dry-run') dryRun = true
+      else if (flag === '--json') json = true
+      else if (flag === '--id' || flag === '--sub') {
+        if (subId !== null) invalid()
+        subId = parseSubscriptionId(takeValue(tail, i))
+        i += 1
+      } else invalid()
+    }
+    return { command, subId, dryRun, json }
+  }
+
+  if (command === 'import-doc-subs') {
+    const seen = new Set()
+    let from = null
+    let includeInactive = false
+    let syncCursors = false
+    let dryRun = false
+    let json = false
+    for (let i = 0; i < tail.length; i += 1) {
+      const flag = tail[i]
+      if (seen.has(flag)) invalid()
+      seen.add(flag)
+      if (flag === '--from') { from = takeValue(tail, i); i += 1 }
+      else if (flag === '--include-inactive') includeInactive = true
+      else if (flag === '--sync-cursors') syncCursors = true
+      else if (flag === '--dry-run') dryRun = true
+      else if (flag === '--json') json = true
+      else invalid()
+    }
+    if (!from) throw new InputError('import-doc-subs 需要通过 --from 指定旧版文档订阅目录。')
+    return { command, from, includeInactive, syncCursors, dryRun, json }
+  }
+
+  if (command === 'export-doc-subs') {
+    const seen = new Set()
+    let to = null
+    let includeInactive = true
+    let hasIncludeFlag = false
+    let hasActiveOnlyFlag = false
+    let dryRun = false
+    let json = false
+    for (let i = 0; i < tail.length; i += 1) {
+      const flag = tail[i]
+      if (seen.has(flag)) invalid()
+      seen.add(flag)
+      if (flag === '--to') { to = takeValue(tail, i); i += 1 }
+      else if (flag === '--include-inactive') { includeInactive = true; hasIncludeFlag = true }
+      else if (flag === '--active-only') { includeInactive = false; hasActiveOnlyFlag = true }
+      else if (flag === '--dry-run') dryRun = true
+      else if (flag === '--json') json = true
+      else invalid()
+    }
+    if (!to) throw new InputError('export-doc-subs 需要通过 --to 指定导出目录。')
+    if (hasIncludeFlag && hasActiveOnlyFlag) throw new InputError('--include-inactive 与 --active-only 不能同时使用。')
+    return { command, to, includeInactive, dryRun, json }
+  }
+
   if (command === 'sub' || command === 'sub-update') {
     const isUpdate = command === 'sub-update'
     let positionalTarget = null
@@ -404,7 +479,7 @@ export function parseSubscriptionArgs(args, now = Date.now()) {
       if (flag === '--notify-type' || flag === '--type') {
         if (notifyType !== undefined) invalid()
         notifyType = takeValue(tail, i)
-        if (!NOTIFY_TYPES.includes(notifyType)) throw new InputError('--notify-type 仅支持 handoff 或 status。')
+        if (!NOTIFY_TYPES.includes(notifyType)) throw new InputError('--notify-type 仅支持 handoff、question 或 status。')
         i += 1
         continue
       }
@@ -448,6 +523,14 @@ export function parseSubscriptionArgs(args, now = Date.now()) {
       if (isUpdate && flag === '--clear-item') { clearItem = true; continue }
       if (isUpdate && flag === '--clear-on') { clearOn = true; continue }
 
+      if (flag === '--watch-cells-range') {
+        const range = takeValue(tail, i).trim()
+        if (!CELL_RANGE_RE.test(range)) throw new InputError('--watch-cells-range 格式无效。')
+        docFilter.watchCellsRange = range
+        hasDocFilter = true
+        i += 1
+        continue
+      }
       const boolSpec = BOOL_FLAG_LOOKUP.get(flag)
       if (boolSpec) {
         if (boolKeys.has(boolSpec.key)) invalid()

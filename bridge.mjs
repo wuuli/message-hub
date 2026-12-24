@@ -659,8 +659,23 @@ export function createChecker({
     }
   }
 
+  async function reportLoginExpired(checked = now(), detail = null) {
+    const status = detail?.errorKind === 'auth_scope' ? 'permissions' : 'invalid'
+    if (enabled) {
+      state.set('login', {
+        status,
+        at: isoTime(checked),
+        ...(detail?.error ? { reason: detail.error } : {})
+      })
+    }
+    if (detail?.errorKind === 'auth_scope') {
+      return { complete: false, failures: 0, loginExpired: false, permissionsMissing: true }
+    }
+    return handleLoginExpiry(checked)
+  }
+
   // Bot sources own no resources to close; the daemon still closes every checker before it reloads.
-  return { start, poll, notify, flush, nextDeliveryAt, verify, replayHeld, onSystemResume,
+  return { start, poll, notify, flush, nextDeliveryAt, verify, replayHeld, onSystemResume, reportLoginExpired,
     close: () => source.close?.(),
     listen: source.listen && (() => source.listen(admit)) }
 }

@@ -31,9 +31,11 @@ const docFilterProps = {
   watch_body_revisions: bool,
   body_quiet_minutes: nonNegInt,
   watch_shares: bool,
-  watch_reactions: bool
+  watch_reactions: bool,
+  watch_cells: bool,
+  watch_cells_range: string
 }
-const notifyTypeSchema = { ...string, enum: ['handoff', 'status'] }
+const notifyTypeSchema = { ...string, enum: ['handoff', 'question', 'status'] }
 const docTypeSchema = { ...string, enum: ['docx', 'doc', 'sheet', 'bitable', 'slides', 'wiki'] }
 const statusFilterSchema = {
   ...string,
@@ -69,6 +71,15 @@ const definitions = [
   ['gc', '执行四层废弃订阅巡检与清理（默认 dry_run: true 演练模式）。', {
     dry_run: bool, purge_days: posInt, silent_days: posInt, json: bool
   }],
+  ['doc-poll', '手动触发飞书云文档评论与变更轮询（支持 --dry-run 演练与单条指定）。', {
+    id: subTarget, dry_run: bool, json: bool
+  }],
+  ['import-doc-subs', '从旧版文档评论订阅目录无损导入至 Message Hub（默认 dry_run: true 演练模式）。', {
+    from: string, include_inactive: bool, sync_cursors: bool, dry_run: bool, json: bool
+  }, ['from']],
+  ['export-doc-subs', '将 Message Hub 文档订阅导出为旧版 JSON 目录以便应急回滚（默认 dry_run: true 演练模式）。', {
+    to: string, include_inactive: bool, dry_run: bool, json: bool
+  }, ['to']],
   ['inbox', '领取并确认该 bot 的待取件。', { bot }],
   ['read', '按消息编号读取正文。', { ids: { type: 'array', items: string, minItems: 1, maxItems: 50 } }, ['ids']],
   ['context', '读取群或话题最近十条消息。', { target: string }, ['target']],
@@ -120,13 +131,13 @@ function valid(value, schema) {
 
 const triStateBoolKeys = [
   'exclude_ai', 'watch_edits', 'include_thread', 'notify_solved', 'include_comment_range',
-  'watch_body_edits', 'watch_body_revisions', 'watch_shares', 'watch_reactions'
+  'watch_body_edits', 'watch_body_revisions', 'watch_shares', 'watch_reactions', 'watch_cells'
 ]
 const subValueKeys = [
   'doc', 'item', 'chat', 'on', 'notify_type', 'extra_note', 'doc_type', 'doc_title', 'sheet_id',
   'include_fields', 'only_users', 'exclude_users', 'exclude_prefixes', 'exclude_suffixes',
   'only_comments', 'also_users', 'quiet_minutes', 'ignore_editors', 'body_quiet_minutes',
-  'kind', 'status', 'purge_days', 'silent_days'
+  'watch_cells_range', 'kind', 'status', 'purge_days', 'silent_days', 'id', 'from', 'to'
 ]
 
 export function toolArgs(name, args, enabled = tools) {
@@ -165,8 +176,17 @@ export function toolArgs(name, args, enabled = tools) {
   if (args.touch) argv.push('--touch')
   if (args.clear_item) argv.push('--clear-item')
   if (args.clear_on) argv.push('--clear-on')
+  if (args.include_inactive === true) argv.push('--include-inactive')
+  else if (name === 'export-doc-subs' && args.include_inactive === false) argv.push('--active-only')
+  if (args.sync_cursors) argv.push('--sync-cursors')
   if (name === 'gc') {
     argv.push(args.dry_run === false ? '--apply' : '--dry-run')
+    if (args.json !== false) argv.push('--json')
+  } else if (name === 'import-doc-subs' || name === 'export-doc-subs') {
+    if (args.dry_run !== false) argv.push('--dry-run')
+    if (args.json !== false) argv.push('--json')
+  } else if (name === 'doc-poll') {
+    if (args.dry_run) argv.push('--dry-run')
     if (args.json !== false) argv.push('--json')
   } else if (args.json) {
     argv.push('--json')
