@@ -671,6 +671,9 @@ export function createChecker({
     if (detail?.errorKind === 'auth_scope') {
       return { complete: false, failures: 0, loginExpired: false, permissionsMissing: true }
     }
+    if (!watchLogin) {
+      return { complete: false, failures: 0, loginExpired: true }
+    }
     return handleLoginExpiry(checked)
   }
 

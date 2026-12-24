@@ -239,9 +239,10 @@ export async function recordDocPollBatch(store, results, {
   }))
 
   const inaccessibleCount = classified.filter((entry) => !entry.ok && entry.errorKind === 'doc_inaccessible').length
+  const totalErrorCount = classified.filter((entry) => !entry.ok).length
   const activeCount = Math.max(totalActiveDocSubs ?? 0, classified.length)
   const systemicGuardTripped = (globalErrorRatio != null && globalErrorRatio >= 0.5) ||
-    (activeCount >= 4 && inaccessibleCount * 2 >= activeCount)
+    (activeCount >= 4 && totalErrorCount * 2 >= activeCount)
 
   // Determine whether any row is ready to cross the retirement gate so auth check runs outside SQLite tx.
   let needsAuthCheck = false
@@ -277,16 +278,27 @@ export async function recordDocPollBatch(store, results, {
       if (!row || !ACTIVE_STATUSES.includes(row.status)) continue
 
       if (entry.ok) {
-        db.prepare(`
-          UPDATE subscriptions SET
-            consecutive_doc_errors = 0,
-            first_doc_error_at = NULL,
-            last_error = NULL,
-            last_error_kind = NULL,
-            last_checked_at = ?,
-            updated_at = ?
-          WHERE id = ?
-        `).run(now, now, row.id)
+        if (entry.preserveDeliveryError) {
+          db.prepare(`
+            UPDATE subscriptions SET
+              consecutive_doc_errors = 0,
+              first_doc_error_at = NULL,
+              last_checked_at = ?,
+              updated_at = ?
+            WHERE id = ?
+          `).run(now, now, row.id)
+        } else {
+          db.prepare(`
+            UPDATE subscriptions SET
+              consecutive_doc_errors = 0,
+              first_doc_error_at = NULL,
+              last_error = NULL,
+              last_error_kind = NULL,
+              last_checked_at = ?,
+              updated_at = ?
+            WHERE id = ?
+          `).run(now, now, row.id)
+        }
         if (store._hasDocTable && row.kind === 'doc') {
           db.prepare('UPDATE doc_subscription_state SET next_poll_at = 0 WHERE subscription_id = ?').run(row.id)
         }

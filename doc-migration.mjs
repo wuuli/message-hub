@@ -4,9 +4,11 @@ import { dirname, join } from 'node:path'
 import { InputError } from './config.mjs'
 import { isAutomationId } from './routes.mjs'
 import { dedupeStrings, normalizeDocFilter } from './sources/lark-cli/doc-comments.mjs'
-import { DOC_TYPES, extractWikiToken, sanitizeDocUrl } from './sources/lark-cli/targets.mjs'
+import {
+  DOC_TYPES, canonicalizeDocFilter, extractWikiToken, sanitizeDocUrl
+} from './sources/lark-cli/targets.mjs'
 import { resolveSubscriptionTypes } from './subscription-cli.mjs'
-import { ALL_STATUSES, NOTIFY_TYPES, RETIRED_STATUSES } from './subscriptions.mjs'
+import { ALL_STATUSES, NOTIFY_TYPES, RETIRED_STATUSES, effectiveStatus } from './subscriptions.mjs'
 
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
 
@@ -67,7 +69,7 @@ export function mapLegacyJsonToRecord(legacy, { botNameMap = new Map(), now = Da
   if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
     throw new InputError('订阅 JSON 必须是一个对象。')
   }
-  const legacyId = typeof legacy.id === 'string' && legacy.id.trim() ? legacy.id.trim() : null
+  const legacyId = typeof legacy.id === 'string' && legacy.id.trim() ? legacy.id.trim().toUpperCase() : null
   const botId = extractBotUuid(legacy.subscriber?.botId ?? legacy.subscriber?.bot)
   if (!botId) {
     throw new InputError(`${legacyId ?? '(unknown)'}: 缺少有效的 subscriber.botId / bot UUID。`)
@@ -95,7 +97,7 @@ export function mapLegacyJsonToRecord(legacy, { botNameMap = new Map(), now = Da
     : null
   let deliveryChat
   if (deliveryItem != null) {
-    deliveryChat = rawChat && rawChat.toLowerCase() === 'home' ? 'home' : null
+    deliveryChat = null
   } else if (!rawChat || rawChat.toLowerCase() === 'home') {
     deliveryChat = 'home'
   } else {
@@ -107,7 +109,6 @@ export function mapLegacyJsonToRecord(legacy, { botNameMap = new Map(), now = Da
   const extraNote = typeof legacy.extraNote === 'string' && legacy.extraNote.trim()
     ? legacy.extraNote.trim()
     : null
-  const note = typeof legacy.note === 'string' ? legacy.note : ''
 
   const docToken = typeof legacy.target?.docToken === 'string' && legacy.target.docToken.trim()
     ? legacy.target.docToken.trim()
@@ -131,9 +132,14 @@ export function mapLegacyJsonToRecord(legacy, { botNameMap = new Map(), now = Da
     ? legacy.target.sheetId.trim()
     : null
 
-  const filter = legacy.filter && typeof legacy.filter === 'object' && !Array.isArray(legacy.filter)
-    ? structuredClone(legacy.filter)
-    : {}
+  const filter = canonicalizeDocFilter(legacy.filter)
+  const topNote = typeof legacy.note === 'string' && legacy.note.trim() ? legacy.note.trim() : ''
+  const filterNote = typeof filter.note === 'string' && filter.note.trim() ? filter.note.trim() : ''
+  const note = topNote || filterNote
+  if (Object.hasOwn(filter, 'note')) {
+    if (note) filter.note = note
+    else delete filter.note
+  }
   const includeFields = Array.isArray(legacy.includeFields) ? [...legacy.includeFields] : null
   const types = resolveSubscriptionTypes('doc', undefined, normalizeDocFilter(filter))
 
@@ -145,19 +151,24 @@ export function mapLegacyJsonToRecord(legacy, { botNameMap = new Map(), now = Da
   const updatedAt = Math.max(createdAt, lastCheckedAt ?? 0, lastDeliveredAt ?? 0)
 
   const rawStatus = typeof legacy.status === 'string' ? legacy.status.trim() : ''
+  const isExpiredByTime = expiresAt != null && expiresAt <= now
   let status
-  if (ALL_STATUSES.includes(rawStatus)) {
+  if (legacy.active === false) {
+    if (rawStatus === 'expired' || isExpiredByTime) status = 'expired'
+    else if (RETIRED_STATUSES.includes(rawStatus)) status = rawStatus
+    else status = 'paused'
+  } else if (RETIRED_STATUSES.includes(rawStatus)) {
     status = rawStatus
-  } else if (rawStatus === 'disabled' || rawStatus === 'inactive') {
-    status = 'paused'
-  } else if (expiresAt != null && expiresAt <= now) {
+  } else if (rawStatus === 'paused' || rawStatus === 'disabled' || rawStatus === 'inactive') {
+    status = isExpiredByTime ? 'expired' : 'paused'
+  } else if (isExpiredByTime) {
     status = 'expired'
   } else {
     status = 'active'
   }
 
   const retiredAt = RETIRED_STATUSES.includes(status)
-    ? (expiresAt != null && expiresAt <= now ? expiresAt : now)
+    ? (status === 'expired' && isExpiredByTime ? expiresAt : now)
     : null
   const retiredReason = status === 'expired'
     ? 'ttl_expired'
@@ -239,12 +250,20 @@ export function mapLegacyJsonToRecord(legacy, { botNameMap = new Map(), now = Da
   }
 }
 
-export function mapStoreRowToLegacyJson(row) {
+export function mapStoreRowToLegacyJson(row, { now = null } = {}) {
   const doc = row.docState ?? {}
   const id = row.legacy_id || `SUB-MH-${row.id}`
+  const status = now != null ? effectiveStatus(row, now) : (row.status ?? 'active')
+  const active = status === 'active'
+  const filter = canonicalizeDocFilter(doc.filter)
+  if (Object.hasOwn(filter, 'note')) {
+    if (row.note) filter.note = row.note
+    else delete filter.note
+  }
   const out = {
     id,
-    status: row.status ?? 'active',
+    active,
+    status,
     createdAt: new Date(row.created_at ?? row.started_at).toISOString(),
     expiresAt: row.expires_at != null ? new Date(row.expires_at).toISOString() : null,
     subscriber: {
@@ -266,7 +285,7 @@ export function mapStoreRowToLegacyJson(row) {
     notifyType: row.notify_type ?? 'handoff',
     ...(row.extra_note ? { extraNote: row.extra_note } : {}),
     ...(row.note ? { note: row.note } : {}),
-    filter: doc.filter ?? {},
+    filter,
     ...(doc.includeFields != null ? { includeFields: doc.includeFields } : {}),
     seenCommentIds: doc.seenCommentIds ?? [],
     seenReplyIds: doc.seenReplyIds ?? [],
@@ -461,7 +480,8 @@ export function exportDocSubs({
   store,
   toDir,
   includeInactive = true,
-  dryRun = false
+  dryRun = false,
+  now = null
 } = {}) {
   if (!toDir || typeof toDir !== 'string') {
     throw new InputError('请通过 --to 指定导出目录。')
@@ -475,7 +495,7 @@ export function exportDocSubs({
   }
 
   for (const row of rows) {
-    const legacy = mapStoreRowToLegacyJson(row)
+    const legacy = mapStoreRowToLegacyJson(row, { now })
     let baseName = String(legacy.id).replace(/[^A-Za-z0-9_-]/g, '_')
     if (usedNames.has(baseName)) {
       baseName = `${baseName}_${row.id}`
@@ -489,6 +509,7 @@ export function exportDocSubs({
     items.push({
       id: row.id,
       legacyId: legacy.id,
+      active: legacy.active,
       status: legacy.status,
       file,
       docToken: legacy.target.docToken,

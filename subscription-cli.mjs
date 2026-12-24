@@ -23,8 +23,8 @@ const SHEET_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 const CELL_RANGE_RE = /^[A-Za-z0-9_!:$-]{1,64}$/
 
 const DOC_BOOL_FLAGS = [
-  ['--exclude-ai', '--no-exclude-ai', 'excludeAi'],
-  ['--watch-edits', '--no-watch-edits', 'watchEdits'],
+  ['--exclude-ai', '--no-exclude-ai', 'excludeAiMarkedReplies', ['--exclude-ai-marked-replies', '--no-exclude-ai-marked-replies']],
+  ['--watch-edits', '--no-watch-edits', 'watchReplyEdits', ['--watch-reply-edits', '--no-watch-reply-edits']],
   ['--include-thread', '--no-include-thread', 'includeThread'],
   ['--notify-solved', '--no-notify-solved', 'notifySolved'],
   ['--include-comment-range', '--no-include-comment-range', 'includeCommentRange'],
@@ -35,13 +35,20 @@ const DOC_BOOL_FLAGS = [
   ['--watch-cells', '--no-watch-cells', 'watchCells']
 ]
 const DOC_CSV_FLAGS = [
-  ['--only-users', 'onlyUsers'],
-  ['--exclude-users', 'excludeUsers'],
-  ['--exclude-prefixes', 'excludePrefixes'],
-  ['--exclude-suffixes', 'excludeSuffixes'],
-  ['--only-comments', 'onlyComments'],
-  ['--also-users', 'alsoUsers'],
-  ['--ignore-editors', 'ignoreEditors']
+  ['--only-users', 'onlyUserIds'],
+  ['--only-user-ids', 'onlyUserIds'],
+  ['--exclude-users', 'excludeUserIds'],
+  ['--exclude-user-ids', 'excludeUserIds'],
+  ['--exclude-prefixes', 'excludeTextPrefixes'],
+  ['--exclude-text-prefixes', 'excludeTextPrefixes'],
+  ['--exclude-suffixes', 'excludeTextSuffixes'],
+  ['--exclude-text-suffixes', 'excludeTextSuffixes'],
+  ['--only-comments', 'onlyCommentIds'],
+  ['--only-comment-ids', 'onlyCommentIds'],
+  ['--also-users', 'alsoUserIds'],
+  ['--also-user-ids', 'alsoUserIds'],
+  ['--ignore-editors', 'ignoreEditorIds'],
+  ['--ignore-editor-ids', 'ignoreEditorIds']
 ]
 const DOC_INT_FLAGS = [
   ['--quiet-minutes', 'quietMinutes'],
@@ -49,9 +56,13 @@ const DOC_INT_FLAGS = [
 ]
 
 const BOOL_FLAG_LOOKUP = new Map()
-for (const [pos, neg, key] of DOC_BOOL_FLAGS) {
+for (const [pos, neg, key, aliases = null] of DOC_BOOL_FLAGS) {
   BOOL_FLAG_LOOKUP.set(pos, { key, value: true })
   BOOL_FLAG_LOOKUP.set(neg, { key, value: false })
+  if (aliases) {
+    BOOL_FLAG_LOOKUP.set(aliases[0], { key, value: true })
+    BOOL_FLAG_LOOKUP.set(aliases[1], { key, value: false })
+  }
 }
 const CSV_FLAG_LOOKUP = new Map(DOC_CSV_FLAGS)
 const INT_FLAG_LOOKUP = new Map(DOC_INT_FLAGS)
@@ -162,7 +173,7 @@ export function resolveSubscriptionTypes(kind, explicitTypes, docFilter = {}) {
 
 export const subscriptionUsage = `
   node cli.mjs wake <自动化 UUID> [--bot 名称或ID]
-  node cli.mjs sub (<群/话题/文档链接或编号> | --doc <文档链接或token>) [--until <时长|YYYY-MM-DD|ISO|none>] [--types 类型,...] [--note 备注] [--bot 名称或ID] [--item 事项号] [--chat home|UUID] [--on 机器] [--notify-type handoff|question|status] [--extra-note 附注] [--doc-type 类型] [--doc-title 标题] [--sheet-id 表ID] [--no-baseline] [--json]
+  node cli.mjs sub (<群/话题/文档链接或编号> | --doc <文档链接或token>) [--until <时长|YYYY-MM-DD|ISO|none>] [--types 类型,...] [--note 备注] [--bot 名称或ID] [--item 事项号] [--chat home|UUID] [--on 机器] [--notify-type handoff|question|status] [--extra-note 附注] [--doc-type 类型] [--doc-title 标题] [--sheet-id 表ID] [--exclude-ai=true|false | --no-exclude-ai] [--no-baseline] [--json]
   node cli.mjs sub-show <订阅ID或SUB编号> [--bot 名称或ID | --all-bots] [--json]
   node cli.mjs sub-update <订阅ID或SUB编号> [--until <时长|YYYY-MM-DD|ISO|none>] [--touch] [--note 备注] [--types 类型,...] [--item 事项号 | --clear-item] [--chat home|UUID] [--on 机器 | --clear-on] [--notify-type handoff|question|status] [--extra-note 附注] [--bot 名称或ID] [--json]
   node cli.mjs sub-pause <订阅ID或SUB编号> [--bot 名称或ID] [--json]
@@ -431,6 +442,7 @@ export function parseSubscriptionArgs(args, now = Date.now()) {
     const docFilter = {}
     let hasDocFilter = false
     const boolKeys = new Set()
+    const csvKeys = new Set()
 
     for (let i = 0; i < tail.length; i += 1) {
       const flag = tail[i]
@@ -531,6 +543,19 @@ export function parseSubscriptionArgs(args, now = Date.now()) {
         i += 1
         continue
       }
+      const eqIndex = flag.indexOf('=')
+      if (eqIndex > 2) {
+        const baseFlag = flag.slice(0, eqIndex)
+        const rawVal = flag.slice(eqIndex + 1).toLowerCase()
+        const baseBool = BOOL_FLAG_LOOKUP.get(baseFlag)
+        if (baseBool && baseBool.value === true && (rawVal === 'true' || rawVal === 'false')) {
+          if (boolKeys.has(baseBool.key)) invalid()
+          boolKeys.add(baseBool.key)
+          docFilter[baseBool.key] = rawVal === 'true'
+          hasDocFilter = true
+          continue
+        }
+      }
       const boolSpec = BOOL_FLAG_LOOKUP.get(flag)
       if (boolSpec) {
         if (boolKeys.has(boolSpec.key)) invalid()
@@ -541,6 +566,8 @@ export function parseSubscriptionArgs(args, now = Date.now()) {
       }
       const csvKey = CSV_FLAG_LOOKUP.get(flag)
       if (csvKey) {
+        if (csvKeys.has(csvKey)) invalid()
+        csvKeys.add(csvKey)
         docFilter[csvKey] = parseCsvList(takeValue(tail, i, isUpdate))
         hasDocFilter = true
         i += 1

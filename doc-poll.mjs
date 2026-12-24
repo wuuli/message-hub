@@ -194,7 +194,10 @@ export async function runDocPollCycle({
       return
     }
 
-    const delivery = await directWaker.deliver({ sub, subject, body, signal: subSignal })
+    const deliverySignals = [cycleAbort.signal, AbortSignal.timeout(perSubTimeoutMs)]
+    if (signal) deliverySignals.push(signal)
+    const deliverySignal = AbortSignal.any(deliverySignals)
+    const delivery = await directWaker.deliver({ sub, subject, body, signal: deliverySignal })
     if (delivery.ok) {
       const mergedPatch = mergeDocStatePatch(sub.docState, evalRes.preDeliveryPatch, evalRes.postDeliveryPatch)
       store.updateDocState(sub.id, mergedPatch, now(), {
@@ -232,6 +235,7 @@ export async function runDocPollCycle({
       settings: gcCfg,
       actor
     })
+    docPollOutcomes.push({ subscriptionId: sub.id, ok: true, preserveDeliveryError: true })
     results[index] = {
       id: sub.id,
       legacyId: sub.legacy_id ?? null,
@@ -259,10 +263,14 @@ export async function runDocPollCycle({
   const compactResults = results.filter(Boolean)
 
   if (!dryRun && docPollOutcomes.length > 0) {
+    const readErrorCount = docPollOutcomes.filter((entry) => !entry.ok).length
+    const sampleSize = Math.max(totalActiveDocSubs, docPollOutcomes.length)
+    const globalErrorRatio = sampleSize >= 4 ? readErrorCount / sampleSize : null
     await recordDocPollBatch(store, docPollOutcomes, {
       now: now(),
       settings: gcCfg,
       totalActiveDocSubs,
+      globalErrorRatio,
       actor,
       checkAuth: typeof lark.auth === 'function'
         ? async () => {

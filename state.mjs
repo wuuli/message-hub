@@ -3,7 +3,9 @@ import { conversationId } from './conversation-updates.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { createSubscriptionStore, matchingSubscription, migrateSubscriptionSchema, subscriptionSchema } from './subscriptions.mjs'
+import {
+  SNAPSHOT_FILE, createSubscriptionStore, matchingSubscription, migrateSubscriptionSchema, subscriptionSchema
+} from './subscriptions.mjs'
 import { createSendStore, sendSchema } from './send-store.mjs'
 
 export const HOUR_MS = 3_600_000
@@ -195,8 +197,11 @@ export function openState(directory, writable = false, acquireLock = writable) {
     db.exec('PRAGMA busy_timeout = 5000')
     if (writable) {
       db.exec('PRAGMA synchronous = FULL')
+      db.exec('PRAGMA foreign_keys = OFF')
       prepareSchema(db)
       db.exec('PRAGMA foreign_keys = ON')
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
+      if (fkViolations.length > 0) throw new StateError('状态库外键完整性检查失败。')
     }
   } catch (error) {
     db?.close()
@@ -208,6 +213,9 @@ export function openState(directory, writable = false, acquireLock = writable) {
   const legacy = !writable && !columns.includes('route')
   const subscriptions = createSubscriptionStore(db, transaction, Boolean(db.prepare(
     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()), { directory, writable })
+  if (writable && subscriptions.v2 && directory && !existsSync(join(directory, SNAPSHOT_FILE))) {
+    subscriptions.writeSnapshot(Date.now())
+  }
   const supportsVerification = columns.includes('verification_id')
   const verificationColumns = supportsVerification ?
     db.prepare('PRAGMA table_info(verification_batches)').all().map(({ name }) => name) : []

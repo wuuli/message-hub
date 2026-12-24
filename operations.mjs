@@ -15,7 +15,9 @@ import { recentUnexpectedErrors } from './log.mjs'
 import { findOrcaEntry } from './orca-history.mjs'
 import { createOrcaDelivery } from './orca-delivery.mjs'
 import { BOT_EVENT_TYPES, isAutomationId, USER_EVENT_TYPES } from './routes.mjs'
-import { isDocInput, isDocToken, parseDocInput } from './sources/lark-cli/targets.mjs'
+import {
+  canonicalizeDocFilter, isDocInput, isDocToken, mergeDocFilter, parseDocInput
+} from './sources/lark-cli/targets.mjs'
 import { describeSubscription, resolveSubscription, resolveSubscriptionTypes } from './subscription-cli.mjs'
 import { createSubscriptionOrca, subscriptionProblem } from './subscription-orca.mjs'
 import { defaultExpiresAt, formatSchemaV1Item } from './subscriptions.mjs'
@@ -293,7 +295,7 @@ export async function executeOperation(args, { root, signal, print = console.log
             note: row.note,
             ...(row.kind === 'doc' ? {
               sheetId: row.sheet_id ?? null,
-              docFilter: row.filter_json ? JSON.parse(row.filter_json) : {},
+              docFilter: row.filter_json ? canonicalizeDocFilter(JSON.parse(row.filter_json)) : {},
               includeFields: row.include_fields_json ? JSON.parse(row.include_fields_json) : null
             } : {}),
             itemClosedSince: row.item_closed_since != null ? new Date(row.item_closed_since).toISOString() : null,
@@ -485,7 +487,11 @@ export async function executeOperation(args, { root, signal, print = console.log
             : args.expiresAt
         if (expiresAt !== null && !(expiresAt > now)) throw new InputError('订阅到期时间必须晚于当前时间。')
         const docFilter = target.kind === 'doc'
-          ? { ...(args.docFilter ?? {}), ...(args.noBaseline ? { noBaseline: true } : {}) }
+          ? canonicalizeDocFilter({
+              excludeAiMarkedReplies: true,
+              ...(args.docFilter ?? {}),
+              ...(args.noBaseline ? { noBaseline: true } : {})
+            })
           : null
         const types = resolveSubscriptionTypes(target.kind, args.types, docFilter ?? {})
         let doc = target.kind === 'doc'
@@ -559,7 +565,26 @@ export async function executeOperation(args, { root, signal, print = console.log
               args.includeFields !== undefined || args.docFilter !== undefined)) {
             throw new InputError('文档过滤参数仅适用于云文档订阅。')
           }
-          const types = args.types !== undefined ? resolveSubscriptionTypes(current.kind, args.types) : undefined
+          let types = args.types !== undefined ? resolveSubscriptionTypes(current.kind, args.types) : undefined
+          if (types === undefined && current.kind === 'doc' && args.docFilter !== undefined) {
+            const watchKeys = ['watchBodyEdits', 'watchBodyRevisions', 'watchShares', 'watchReactions', 'watchCells']
+            if (watchKeys.some((key) => Object.hasOwn(args.docFilter, key))) {
+              const existingFilter = current.filter_json ? JSON.parse(current.filter_json) : {}
+              const mergedFilter = mergeDocFilter(existingFilter, args.docFilter)
+              const nextSet = new Set(Array.isArray(current.types) && current.types.length
+                ? current.types
+                : ['doc_comment', 'doc_reply'])
+              if (mergedFilter.watchBodyEdits || mergedFilter.watchBodyRevisions) nextSet.add('doc_body')
+              else nextSet.delete('doc_body')
+              if (mergedFilter.watchShares) nextSet.add('doc_share')
+              else nextSet.delete('doc_share')
+              if (mergedFilter.watchReactions) nextSet.add('doc_reaction')
+              else nextSet.delete('doc_reaction')
+              if (mergedFilter.watchCells) nextSet.add('doc_cell')
+              else nextSet.delete('doc_cell')
+              types = nextSet.size ? [...nextSet] : ['doc_comment', 'doc_reply']
+            }
+          }
           const hasExpiresAt = args.untilMode !== 'keep'
           const updated = store.update(botId, args.target, {
             hasExpiresAt,

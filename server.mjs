@@ -14,7 +14,7 @@ const nonNegInt = { type: 'integer', minimum: 0 }
 const subTarget = { oneOf: [posInt, { type: 'string', minLength: 1, maxLength: 64 }] }
 const bot = { ...string, description: '本机 Orca bot 名称或 ID，默认使用当前会话。' }
 const docFilterProps = {
-  exclude_ai: bool,
+  exclude_ai: { ...bool, description: '排除 AI 标记回复（新建文档订阅默认 true，传 false 关闭）。' },
   only_users: optionalEmptyString,
   exclude_users: optionalEmptyString,
   exclude_prefixes: optionalEmptyString,

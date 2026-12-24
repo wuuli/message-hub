@@ -21,6 +21,46 @@ export const DOC_TYPES = ['docx', 'doc', 'sheet', 'bitable', 'slides']
 export const INPUT_DOC_TYPES = [...DOC_TYPES, 'wiki']
 export const isDocToken = (value) => typeof value === 'string' && DOC_TOKEN.test(value)
 
+export const DOC_FILTER_ALIAS_TO_CANONICAL = Object.freeze({
+  excludeAi: 'excludeAiMarkedReplies',
+  watchEdits: 'watchReplyEdits',
+  onlyUsers: 'onlyUserIds',
+  excludeUsers: 'excludeUserIds',
+  excludePrefixes: 'excludeTextPrefixes',
+  excludeSuffixes: 'excludeTextSuffixes',
+  onlyComments: 'onlyCommentIds',
+  alsoUsers: 'alsoUserIds',
+  ignoreEditors: 'ignoreEditorIds'
+})
+
+function cloneFilterValue(value) {
+  if (Array.isArray(value)) return [...value]
+  if (value && typeof value === 'object') return structuredClone(value)
+  return value
+}
+
+export function canonicalizeDocFilter(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined || Object.hasOwn(DOC_FILTER_ALIAS_TO_CANONICAL, key)) continue
+    out[key] = cloneFilterValue(value)
+  }
+  for (const [alias, canonical] of Object.entries(DOC_FILTER_ALIAS_TO_CANONICAL)) {
+    if (!Object.hasOwn(raw, alias) || raw[alias] === undefined) continue
+    if (!Object.hasOwn(out, canonical)) {
+      out[canonical] = cloneFilterValue(raw[alias])
+    }
+  }
+  return out
+}
+
+export function mergeDocFilter(existingRaw, patchRaw) {
+  const base = canonicalizeDocFilter(existingRaw)
+  const patch = canonicalizeDocFilter(patchRaw)
+  return { ...base, ...patch }
+}
+
 export function sanitizeDocUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return ''
   const link = URL.parse(raw.trim())

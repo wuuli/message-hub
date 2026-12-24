@@ -479,7 +479,8 @@ test('sub-show, sub-update, sub-pause, and sub-resume lifecycle transitions work
 
   // sub-show
   const shown = JSON.parse((await run(['sub-show', '1', '--json'])).text)
-  assert.equal(shown.docFilter.excludeAi, true)
+  assert.equal(shown.docFilter.excludeAiMarkedReplies, true)
+  assert.equal(shown.docFilter.excludeAi, undefined)
   assert.equal(shown.docFilter.quietMinutes, 5)
 
   // sub-update merges filter, updates note, clears item, and sets permanent with note
@@ -491,8 +492,10 @@ test('sub-show, sub-update, sub-pause, and sub-resume lifecycle transitions work
   assert.equal(updated.delivery.itemNumber, null)
 
   const shownAfter = JSON.parse((await run(['sub-show', '1', '--json'])).text)
-  assert.equal(shownAfter.docFilter.excludeAi, true)
+  assert.equal(shownAfter.docFilter.excludeAiMarkedReplies, true)
+  assert.equal(shownAfter.docFilter.excludeAi, undefined)
   assert.equal(shownAfter.docFilter.watchShares, true)
+  assert.ok(shownAfter.types.includes('doc_share'))
 
   // sub-pause & sub-resume
   const paused = JSON.parse((await run(['sub-pause', '1', '--json'])).text)

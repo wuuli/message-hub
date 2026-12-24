@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { InputError } from './config.mjs'
-import { DOC_TYPES, sanitizeDocUrl } from './sources/lark-cli/targets.mjs'
+import {
+  DOC_TYPES, canonicalizeDocFilter, mergeDocFilter, sanitizeDocUrl
+} from './sources/lark-cli/targets.mjs'
 
 export const RECEIPT_WAIT_MS = 10 * 60_000
 export const MAX_WAKES = 3
@@ -107,50 +109,34 @@ export const subscriptionSchema = `
   );
 `
 
+function normalizeLegacyId(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? trimmed.toUpperCase() : null
+}
+
+function ensureForeignKeysOffForRebuild(db) {
+  const wasOn = Boolean(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys)
+  if (!wasOn) return () => {}
+  db.exec('PRAGMA foreign_keys = OFF')
+  const stillOn = Boolean(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys)
+  if (stillOn) {
+    throw new Error('重建 subscriptions 表前必须在事务外关闭 PRAGMA foreign_keys。')
+  }
+  return () => {
+    db.exec('PRAGMA foreign_keys = ON')
+    const violations = db.prepare('PRAGMA foreign_key_check').all()
+    if (violations.length > 0) throw new Error('重建 subscriptions 表后外键完整性检查失败。')
+  }
+}
+
 export function migrateSubscriptionSchema(db) {
   const columns = db.prepare('PRAGMA table_info(subscriptions)').all().map(({ name }) => name)
   if (columns.length === 0) {
     db.exec(`CREATE TABLE subscriptions (${SUBSCRIPTIONS_V2_COLUMNS});`)
   } else if (!columns.includes('status')) {
-    const oldSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()?.seq ?? 0
-    db.exec(`
-      CREATE TABLE subscriptions_v2 (${SUBSCRIPTIONS_V2_COLUMNS});
-      INSERT INTO subscriptions_v2 (
-        id, legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
-        types, started_at, cursor, expires_at, note,
-        delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
-        status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
-        item_closed_since, consecutive_doc_errors, first_doc_error_at,
-        consecutive_delivery_errors, first_delivery_error_at,
-        last_error, last_error_kind, retired_at, retired_reason
-      )
-      SELECT
-        s.id, NULL, s.bot_id,
-        (SELECT a.bot FROM subscription_automations a WHERE a.bot_id = s.bot_id),
-        s.kind, s.target, s.chat_id, s.thread_id, s.root_id,
-        s.types, s.started_at, s.cursor, s.expires_at, s.note,
-        'inbox_wake', NULL, NULL, NULL, 'handoff', NULL,
-        'active', s.started_at, s.started_at, NULL, NULL, s.started_at,
-        NULL, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL
-      FROM subscriptions s;
-      DROP TABLE subscriptions;
-      ALTER TABLE subscriptions_v2 RENAME TO subscriptions;
-    `)
-    const maxId = db.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM subscriptions').get()?.max_id ?? 0
-    const nextSeq = Math.max(oldSeq, maxId)
-    if (nextSeq > 0) {
-      const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()
-      if (seqRow) {
-        if (seqRow.seq < nextSeq) {
-          db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'subscriptions'").run(nextSeq)
-        }
-      } else {
-        db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('subscriptions', ?)").run(nextSeq)
-      }
-    }
-  } else {
-    const tableSql = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()?.sql ?? ''
-    if (tableSql && !tableSql.includes("'question'")) {
+    const restoreFk = ensureForeignKeysOffForRebuild(db)
+    try {
       const oldSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()?.seq ?? 0
       db.exec(`
         CREATE TABLE subscriptions_v2 (${SUBSCRIPTIONS_V2_COLUMNS});
@@ -164,14 +150,14 @@ export function migrateSubscriptionSchema(db) {
           last_error, last_error_kind, retired_at, retired_reason
         )
         SELECT
-          id, legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
-          types, started_at, cursor, expires_at, note,
-          delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
-          status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
-          item_closed_since, consecutive_doc_errors, first_doc_error_at,
-          consecutive_delivery_errors, first_delivery_error_at,
-          last_error, last_error_kind, retired_at, retired_reason
-        FROM subscriptions;
+          s.id, NULL, s.bot_id,
+          (SELECT a.bot FROM subscription_automations a WHERE a.bot_id = s.bot_id),
+          s.kind, s.target, s.chat_id, s.thread_id, s.root_id,
+          s.types, s.started_at, s.cursor, s.expires_at, s.note,
+          'inbox_wake', NULL, NULL, NULL, 'handoff', NULL,
+          'active', s.started_at, s.started_at, NULL, NULL, s.started_at,
+          NULL, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL
+        FROM subscriptions s;
         DROP TABLE subscriptions;
         ALTER TABLE subscriptions_v2 RENAME TO subscriptions;
       `)
@@ -187,12 +173,76 @@ export function migrateSubscriptionSchema(db) {
           db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('subscriptions', ?)").run(nextSeq)
         }
       }
+    } finally {
+      restoreFk()
+    }
+  } else {
+    const tableSql = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()?.sql ?? ''
+    if (tableSql && !tableSql.includes("'question'")) {
+      const restoreFk = ensureForeignKeysOffForRebuild(db)
+      try {
+        const oldSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()?.seq ?? 0
+        db.exec(`
+          CREATE TABLE subscriptions_v2 (${SUBSCRIPTIONS_V2_COLUMNS});
+          INSERT INTO subscriptions_v2 (
+            id, legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
+            types, started_at, cursor, expires_at, note,
+            delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
+            status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
+            item_closed_since, consecutive_doc_errors, first_doc_error_at,
+            consecutive_delivery_errors, first_delivery_error_at,
+            last_error, last_error_kind, retired_at, retired_reason
+          )
+          SELECT
+            id, legacy_id, bot_id, bot_name, kind, target, chat_id, thread_id, root_id,
+            types, started_at, cursor, expires_at, note,
+            delivery_mode, delivery_on, delivery_chat, delivery_item, notify_type, extra_note,
+            status, created_at, updated_at, last_checked_at, last_delivered_at, last_activity_at,
+            item_closed_since, consecutive_doc_errors, first_doc_error_at,
+            consecutive_delivery_errors, first_delivery_error_at,
+            last_error, last_error_kind, retired_at, retired_reason
+          FROM subscriptions;
+          DROP TABLE subscriptions;
+          ALTER TABLE subscriptions_v2 RENAME TO subscriptions;
+        `)
+        const maxId = db.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM subscriptions').get()?.max_id ?? 0
+        const nextSeq = Math.max(oldSeq, maxId)
+        if (nextSeq > 0) {
+          const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'subscriptions'").get()
+          if (seqRow) {
+            if (seqRow.seq < nextSeq) {
+              db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'subscriptions'").run(nextSeq)
+            }
+          } else {
+            db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('subscriptions', ?)").run(nextSeq)
+          }
+        }
+      } finally {
+        restoreFk()
+      }
     }
   }
 
   const wakeColumns = db.prepare('PRAGMA table_info(subscription_wakes)').all().map(({ name }) => name)
   if (wakeColumns.length > 0 && !wakeColumns.includes('problem_since')) {
     db.exec('ALTER TABLE subscription_wakes ADD COLUMN problem_since INTEGER;')
+  }
+
+  db.exec(`
+    UPDATE OR IGNORE subscriptions
+      SET delivery_chat = NULL
+      WHERE delivery_item IS NOT NULL AND delivery_chat = 'home';
+
+    UPDATE OR IGNORE subscriptions
+      SET legacy_id = UPPER(TRIM(legacy_id))
+      WHERE legacy_id IS NOT NULL AND legacy_id != UPPER(TRIM(legacy_id));
+  `)
+
+  const legacyIndexSql = db.prepare(
+    "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'subscriptions_legacy_id_unique'"
+  ).get()?.sql ?? ''
+  if (legacyIndexSql && !/COLLATE\s+NOCASE/i.test(legacyIndexSql)) {
+    db.exec('DROP INDEX subscriptions_legacy_id_unique;')
   }
 
   db.exec(`
@@ -208,7 +258,7 @@ export function migrateSubscriptionSchema(db) {
       WHERE status IN ('active', 'paused');
 
     CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_legacy_id_unique
-      ON subscriptions (legacy_id) WHERE legacy_id IS NOT NULL;
+      ON subscriptions (legacy_id COLLATE NOCASE) WHERE legacy_id IS NOT NULL;
 
     CREATE INDEX IF NOT EXISTS subscriptions_status_kind ON subscriptions (status, kind);
 
@@ -606,7 +656,9 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
       : null
     if (existing) {
       const mergedFilter = doc.filter !== undefined
-        ? JSON.stringify({ ...parseJsonSafe(existing.filter_json, {}), ...doc.filter })
+        ? JSON.stringify(doc.replaceFilter
+            ? canonicalizeDocFilter(doc.filter)
+            : mergeDocFilter(parseJsonSafe(existing.filter_json, {}), doc.filter))
         : existing.filter_json
       const includeFieldsJson = doc.includeFields !== undefined
         ? (doc.includeFields == null ? null : JSON.stringify(doc.includeFields))
@@ -645,7 +697,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
       doc.docUrl ?? '',
       doc.docTitle ?? doc.docToken,
       doc.sheetId ?? null,
-      JSON.stringify(doc.filter ?? {}),
+      JSON.stringify(canonicalizeDocFilter(doc.filter)),
       doc.includeFields == null ? null : JSON.stringify(doc.includeFields),
       JSON.stringify(doc.seenCommentIds ?? []),
       JSON.stringify(doc.seenReplyIds ?? []),
@@ -721,6 +773,8 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
 
       validateRouting({ kind, deliveryMode, deliveryOn, deliveryChat, deliveryItem, notifyType })
       if (kind === 'doc' && !doc) throw new InputError('文档订阅缺少文档元数据。')
+      const normalizedLegacyId = normalizeLegacyId(legacyId)
+      const resolvedChat = deliveryItem != null ? null : deliveryChat
 
       const id = write(() => {
         softExpireInTx(now, actor)
@@ -733,7 +787,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
                 AND COALESCE(delivery_chat, '') = COALESCE(?, '')
                 AND COALESCE(delivery_item, -1) = COALESCE(?, -1)
                 AND status IN ('active', 'paused')
-            `).get(botId, kind, target, deliveryOn, deliveryChat, deliveryItem)
+            `).get(botId, kind, target, deliveryOn, resolvedChat, deliveryItem)
           : null
 
         if (existing) {
@@ -753,14 +807,14 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
               retired_reason = NULL
             WHERE id = ?
           `).run(
-            resolvedBotName, legacyId, JSON.stringify(types), expiresAt, note,
+            resolvedBotName, normalizedLegacyId, JSON.stringify(types), expiresAt, note,
             notifyType, extraNote, now, now, existing.id
           )
           if (kind === 'doc') upsertDocStateInTx(existing.id, doc, { preserveExisting: true })
           writeAudit({
             atMs: now,
             subscriptionId: existing.id,
-            legacyId,
+            legacyId: normalizedLegacyId,
             botId,
             kind,
             target,
@@ -783,9 +837,9 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
           `).get(
-            legacyId, botId, resolvedBotName, kind, target, chatId, threadId, rootId,
+            normalizedLegacyId, botId, resolvedBotName, kind, target, chatId, threadId, rootId,
             JSON.stringify(types), createdAt, createdAt, expiresAt, note,
-            deliveryMode, deliveryOn, deliveryChat, deliveryItem, notifyType, extraNote,
+            deliveryMode, deliveryOn, resolvedChat, deliveryItem, notifyType, extraNote,
             status, createdAt, updatedAt, lastCheckedAt, lastDeliveredAt, lastActivityAt,
             retiredAt, retiredReason
           ).id
@@ -799,7 +853,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         writeAudit({
           atMs: now,
           subscriptionId: insertedId,
-          legacyId,
+          legacyId: normalizedLegacyId,
           botId,
           kind,
           target,
@@ -824,7 +878,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         if (!current) throw new InputError('未找到该 bot 的对应订阅。')
         const nextNote = patch.note !== undefined ? patch.note : current.note
         const nextExpiresAt = patch.hasExpiresAt ? patch.expiresAt : current.expires_at
-        if (patch.hasExpiresAt && nextExpiresAt === null && !String(nextNote ?? '').trim()) {
+        if ((patch.hasExpiresAt || patch.note !== undefined) && nextExpiresAt === null && !String(nextNote ?? '').trim()) {
           throw new InputError('使用 --until none 长期订阅时必须通过 --note 说明原因。')
         }
         if (patch.hasExpiresAt && nextExpiresAt !== null && nextExpiresAt <= now) {
@@ -835,9 +889,6 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         let nextChat = patch.deliveryChat !== undefined ? patch.deliveryChat : current.delivery_chat
         if (patch.deliveryItem !== undefined && patch.deliveryChat === undefined && nextChat !== 'home') {
           nextChat = null
-        } else if (patch.clearItem && patch.deliveryChat === undefined &&
-            current.delivery_mode === 'direct_handoff' && nextChat == null) {
-          nextChat = 'home'
         }
         const nextNotifyType = patch.notifyType !== undefined ? patch.notifyType : current.notify_type
         const nextExtraNote = patch.extraNote !== undefined ? patch.extraNote : current.extra_note
@@ -850,6 +901,12 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
           deliveryItem: nextItem,
           notifyType: nextNotifyType
         })
+        if (nextItem != null) {
+          nextChat = null
+        } else if (patch.clearItem && patch.deliveryChat === undefined &&
+            current.delivery_mode === 'direct_handoff' && nextChat == null) {
+          nextChat = 'home'
+        }
 
         const itemChanged = nextItem !== current.delivery_item
         const targetChanged = itemChanged || nextOn !== current.delivery_on || nextChat !== current.delivery_chat
@@ -885,8 +942,21 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
           throw error
         }
 
+        let effectiveFilterPatch = patch.filterPatch
+        let replaceFilter = false
+        if (current.kind === 'doc' && patch.note !== undefined) {
+          const existingFilter = parseJsonSafe(current.filter_json, {})
+          if (Object.hasOwn(existingFilter, 'note') ||
+              (effectiveFilterPatch && Object.hasOwn(effectiveFilterPatch, 'note'))) {
+            effectiveFilterPatch = mergeDocFilter(existingFilter, effectiveFilterPatch ?? {})
+            if (String(nextNote ?? '').trim()) effectiveFilterPatch.note = nextNote
+            else delete effectiveFilterPatch.note
+            replaceFilter = true
+          }
+        }
+
         if (current.kind === 'doc' && (patch.docTitle !== undefined || patch.sheetId !== undefined ||
-            patch.filterPatch !== undefined || patch.includeFields !== undefined)) {
+            effectiveFilterPatch !== undefined || patch.includeFields !== undefined)) {
           upsertDocStateInTx(current.id, {
             docToken: current.doc_token ?? current.target,
             docType: current.doc_type ?? 'docx',
@@ -894,7 +964,8 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
             docUrl: current.doc_url ?? '',
             docTitle: patch.docTitle ?? current.doc_title ?? current.target,
             sheetId: patch.sheetId ?? current.sheet_id ?? null,
-            filter: patch.filterPatch,
+            filter: effectiveFilterPatch,
+            replaceFilter,
             includeFields: patch.includeFields
           }, { preserveExisting: true })
         }
@@ -952,7 +1023,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         if (!current) throw new InputError('未找到该 bot 的对应订阅。')
         const nextNote = note !== undefined ? note : current.note
         const nextExpiresAt = hasExpiresAt ? expiresAt : current.expires_at
-        if (hasExpiresAt && nextExpiresAt === null && !String(nextNote ?? '').trim()) {
+        if ((hasExpiresAt || note !== undefined) && nextExpiresAt === null && !String(nextNote ?? '').trim()) {
           throw new InputError('使用 --until none 长期订阅时必须通过 --note 说明原因。')
         }
         if (nextExpiresAt != null && nextExpiresAt <= now) {
@@ -961,7 +1032,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         const nextItem = clearItem ? null : current.delivery_item
         const nextChat = clearItem && current.delivery_mode === 'direct_handoff' && current.delivery_chat == null
           ? 'home'
-          : current.delivery_chat
+          : (nextItem != null ? null : current.delivery_chat)
         try {
           db.prepare(`
             UPDATE subscriptions SET
@@ -1184,11 +1255,13 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
       validateRouting({ kind: 'doc', deliveryMode, deliveryOn, deliveryChat, deliveryItem, notifyType })
       if (!doc || !doc.docToken) throw new InputError('导入文档订阅缺少 docToken。')
       if (!ALL_STATUSES.includes(status)) throw new InputError(`不支持的导入状态：${status}。`)
+      const normalizedLegacyId = normalizeLegacyId(legacyId)
+      const resolvedChat = deliveryItem != null ? null : deliveryChat
 
       const result = write(() => {
         let existing = null
-        if (legacyId) {
-          existing = db.prepare('SELECT * FROM subscriptions WHERE UPPER(legacy_id) = UPPER(?)').get(legacyId)
+        if (normalizedLegacyId) {
+          existing = db.prepare('SELECT * FROM subscriptions WHERE UPPER(legacy_id) = UPPER(?)').get(normalizedLegacyId)
         }
         if (!existing && ACTIVE_STATUSES.includes(status)) {
           existing = db.prepare(`
@@ -1198,7 +1271,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
               AND COALESCE(delivery_chat, '') = COALESCE(?, '')
               AND COALESCE(delivery_item, -1) = COALESCE(?, -1)
               AND status IN ('active', 'paused')
-          `).get(botId, target, deliveryOn, deliveryChat, deliveryItem)
+          `).get(botId, target, deliveryOn, resolvedChat, deliveryItem)
         }
 
         if (existing) {
@@ -1272,7 +1345,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
           writeAudit({
             atMs: now,
             subscriptionId: existing.id,
-            legacyId: existing.legacy_id ?? legacyId,
+            legacyId: existing.legacy_id ?? normalizedLegacyId,
             botId: existing.bot_id,
             kind: 'doc',
             target: existing.target,
@@ -1300,9 +1373,9 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
             ) VALUES (?, ?, ?, 'doc', ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
           `).get(
-            legacyId, botId, resolvedBotName, target,
+            normalizedLegacyId, botId, resolvedBotName, target,
             JSON.stringify(types), createdAt, lastCheckedAt ?? createdAt, expiresAt, note,
-            deliveryMode, deliveryOn, deliveryChat, deliveryItem, notifyType, extraNote,
+            deliveryMode, deliveryOn, resolvedChat, deliveryItem, notifyType, extraNote,
             status, createdAt, updatedAt, lastCheckedAt, lastDeliveredAt, lastActivityAt,
             lastError, retiredAt, retiredReason
           ).id
@@ -1316,7 +1389,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         writeAudit({
           atMs: now,
           subscriptionId: insertedId,
-          legacyId,
+          legacyId: normalizedLegacyId,
           botId,
           kind: 'doc',
           target,
@@ -1326,7 +1399,7 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
             status,
             deliveryMode,
             deliveryOn,
-            deliveryChat,
+            deliveryChat: resolvedChat,
             deliveryItem,
             permanent: expiresAt == null
           }
@@ -1405,8 +1478,9 @@ export function createSubscriptionStore(db, transaction, supported, { directory 
         ]
         for (const [key, column, serialize] of map) {
           if (!Object.hasOwn(patch, key)) continue
+          const value = key === 'filter' ? canonicalizeDocFilter(patch[key]) : patch[key]
           columns.push(`${column} = ?`)
-          values.push(serialize ? (patch[key] == null ? null : JSON.stringify(patch[key])) : patch[key])
+          values.push(serialize ? (value == null ? null : JSON.stringify(value)) : value)
         }
         if (columns.length) {
           db.prepare(`UPDATE doc_subscription_state SET ${columns.join(', ')} WHERE subscription_id = ?`)

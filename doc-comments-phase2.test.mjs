@@ -19,8 +19,10 @@ import {
   NO_REPLY_NOTE
 } from './sources/lark-cli/doc-comments.mjs'
 import { LarkError } from './sources/lark-cli/lark.mjs'
+import { DOC_FILTER_ALIAS_TO_CANONICAL } from './sources/lark-cli/targets.mjs'
 import { openState } from './state.mjs'
 import { parseSubscriptionArgs } from './subscription-cli.mjs'
+import { migrateSubscriptionSchema } from './subscriptions.mjs'
 import {
   buildDirectSendArgs,
   createDirectWaker,
@@ -918,6 +920,7 @@ test('runDocPollCycle: auth/auth_scope aborts cycle without incrementing doc err
   const checker = createChecker({
     state,
     routes: [route],
+    watchLogin: true,
     signal: new AbortController().signal,
     log: () => {},
     now: () => BASE_NOW
@@ -1536,4 +1539,695 @@ test('docPoll defaults & budget isolation: docPoll.enabled defaults false and ru
     nowMs: BASE_NOW
   })
   assert.deepEqual(base.seenReplyIds, ['r1'])
+})
+
+// ============================================================================
+// Group E: Round-1 Review Regressions (B1-B4 & N1-N6)
+// ============================================================================
+
+test('B1 regression: Phase-1 v2 -> Phase-2 v2 rebuild preserves doc_subscription_state and snapshots under Node 22 default FK ON', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mh-r1-b1-'))
+  let state
+  t.after(() => {
+    try { state?.close() } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+  const dbPath = join(dir, 'state.sqlite')
+  const rawDb = new DatabaseSync(dbPath)
+  rawDb.exec(`
+    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO kv VALUES ('schema_version', '2');
+    CREATE TABLE subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      legacy_id TEXT UNIQUE,
+      bot_id TEXT NOT NULL,
+      bot_name TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('chat', 'thread', 'doc')),
+      target TEXT NOT NULL,
+      chat_id TEXT,
+      thread_id TEXT,
+      root_id TEXT,
+      types TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      cursor INTEGER NOT NULL,
+      expires_at INTEGER,
+      note TEXT NOT NULL DEFAULT '',
+      delivery_mode TEXT NOT NULL DEFAULT 'inbox_wake' CHECK (delivery_mode IN ('inbox_wake', 'direct_handoff')),
+      delivery_on TEXT,
+      delivery_chat TEXT,
+      delivery_item INTEGER,
+      notify_type TEXT NOT NULL DEFAULT 'handoff' CHECK (notify_type IN ('handoff', 'status')),
+      extra_note TEXT,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','expired','retired_item_closed','retired_target_gone','retired_doc_inaccessible')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      last_checked_at INTEGER,
+      last_delivered_at INTEGER,
+      last_activity_at INTEGER NOT NULL,
+      item_closed_since INTEGER,
+      consecutive_doc_errors INTEGER NOT NULL DEFAULT 0,
+      first_doc_error_at INTEGER,
+      consecutive_delivery_errors INTEGER NOT NULL DEFAULT 0,
+      first_delivery_error_at INTEGER,
+      last_error TEXT,
+      last_error_kind TEXT,
+      retired_at INTEGER,
+      retired_reason TEXT
+    );
+    CREATE TABLE doc_subscription_state (
+      subscription_id INTEGER PRIMARY KEY REFERENCES subscriptions(id) ON DELETE CASCADE,
+      doc_token TEXT NOT NULL,
+      doc_type TEXT NOT NULL CHECK (doc_type IN ('docx', 'doc', 'sheet', 'bitable', 'slides')),
+      wiki_token TEXT,
+      doc_url TEXT NOT NULL,
+      doc_title TEXT NOT NULL,
+      sheet_id TEXT,
+      filter_json TEXT NOT NULL DEFAULT '{}',
+      include_fields_json TEXT,
+      seen_comment_ids_json TEXT NOT NULL DEFAULT '[]',
+      seen_reply_ids_json TEXT NOT NULL DEFAULT '[]',
+      reply_edit_snapshot_json TEXT,
+      doc_snapshot_json TEXT,
+      share_snapshot_json TEXT,
+      body_revision_state_json TEXT,
+      reaction_snapshot_json TEXT,
+      cell_snapshot_json TEXT,
+      next_poll_at INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO subscriptions (
+      id, legacy_id, bot_id, bot_name, kind, target, types, started_at, cursor, expires_at, note,
+      delivery_mode, delivery_chat, delivery_item, notify_type, status, created_at, updated_at, last_activity_at
+    ) VALUES (
+      7, 'SUB-B1', '${BOT_A}', 'CascadeBot', 'doc', '${DOC_TOKEN}', '["doc_comment","doc_reply"]',
+      ${BASE_NOW}, ${BASE_NOW}, ${BASE_NOW + DAY_MS}, 'keep-state',
+      'direct_handoff', 'home', 42, 'handoff', 'active', ${BASE_NOW}, ${BASE_NOW}, ${BASE_NOW}
+    );
+    INSERT INTO doc_subscription_state (
+      subscription_id, doc_token, doc_type, wiki_token, doc_url, doc_title, sheet_id,
+      filter_json, include_fields_json, seen_comment_ids_json, seen_reply_ids_json,
+      reply_edit_snapshot_json, doc_snapshot_json, share_snapshot_json,
+      body_revision_state_json, reaction_snapshot_json, cell_snapshot_json, next_poll_at
+    ) VALUES (
+      7, '${DOC_TOKEN}', 'docx', 'wikcnKeep001', '${DOC_URL}', 'Preserved Doc', 'shtKeep01',
+      '{"excludeAiMarkedReplies":true,"watchShares":true}', '["comments","body"]', '["c1","c2"]', '["r1","r2"]',
+      '{"r1":100}', '{"latestModifyTime":200}', '["openid:ou_1:edit"]',
+      '{"baseRev":9}', '{"c1:r1:OK":1}', '{"C29":"PASS"}', 0
+    );
+  `)
+
+  // Direct call inside a transaction while FK is ON must refuse silent cascade deletion
+  rawDb.exec('PRAGMA foreign_keys = ON')
+  rawDb.exec('BEGIN IMMEDIATE')
+  assert.throws(() => migrateSubscriptionSchema(rawDb), /PRAGMA foreign_keys/)
+  rawDb.exec('ROLLBACK')
+  assert.equal(rawDb.prepare('SELECT COUNT(*) AS n FROM doc_subscription_state').get().n, 1)
+  rawDb.close()
+
+  // Opening via openState upgrades cleanly without cascading doc_subscription_state
+  state = openState(dir, true, false)
+  const preserved = state.subscriptions.getDocSubscription(7)
+  assert.ok(preserved, 'doc_subscription_state row must survive rebuild')
+  assert.equal(preserved.delivery_item, 42)
+  assert.equal(preserved.delivery_chat, null, 'B4 migration healing normalizes delivery_chat=NULL for item-bound rows')
+  assert.deepEqual(preserved.docState.seenCommentIds, ['c1', 'c2'])
+  assert.deepEqual(preserved.docState.seenReplyIds, ['r1', 'r2'])
+  assert.deepEqual(preserved.docState.replyEditSnapshot, { r1: 100 })
+  assert.deepEqual(preserved.docState.docSnapshot, { latestModifyTime: 200 })
+  assert.deepEqual(preserved.docState.shareSnapshot, ['openid:ou_1:edit'])
+  assert.deepEqual(preserved.docState.bodyRevisionState, { baseRev: 9 })
+  assert.deepEqual(preserved.docState.reactionSnapshot, { 'c1:r1:OK': 1 })
+  assert.deepEqual(preserved.docState.cellSnapshot, { C29: 'PASS' })
+
+  const fkOn = state.subscriptions._db.prepare('PRAGMA foreign_keys').get().foreign_keys
+  assert.equal(fkOn, 1)
+  assert.deepEqual(state.subscriptions._db.prepare('PRAGMA foreign_key_check').all(), [])
+
+  const qId = addDocToStore(state.subscriptions, {
+    legacyId: 'SUB-B1-Q',
+    notifyType: 'question',
+    doc: { docToken: 'doxcnB1Question01' }
+  })
+  assert.equal(state.subscriptions.getDocSubscription(qId).notify_type, 'question')
+})
+
+test('B2 regression: export emits active boolean; import respects legacy.active=false, past expiresAt, and filter.note', async (t) => {
+  const { dir, state } = openTempState(t)
+  const legacyDir = join(dir, 'legacy-b2')
+  const exportDir = join(dir, 'export-b2')
+  mkdirSync(legacyDir, { recursive: true })
+
+  const fixtures = [
+    {
+      id: 'SUB-B2-1',
+      active: false,
+      status: 'active',
+      createdAt: '2026-04-01T00:00:00.000Z',
+      expiresAt: '2026-06-01T00:00:00.000Z',
+      subscriber: { botId: BOT_A, botName: 'DemoBot', chat: 'home' },
+      target: { docUrl: DOC_URL, docToken: 'doxcnB2Disabled01', docType: 'docx', docTitle: 'Disabled With Active Status' },
+      filter: {}
+    },
+    {
+      id: 'SUB-B2-2',
+      active: false,
+      createdAt: '2026-04-01T00:00:00.000Z',
+      expiresAt: null,
+      subscriber: { botId: BOT_A, botName: 'DemoBot', chat: 'home' },
+      target: { docUrl: DOC_URL, docToken: 'doxcnB2Disabled02', docType: 'docx', docTitle: 'Disabled No Status' },
+      filter: {}
+    },
+    {
+      id: 'SUB-B2-3',
+      active: true,
+      status: 'active',
+      createdAt: '2026-03-01T00:00:00.000Z',
+      expiresAt: '2026-04-15T00:00:00.000Z',
+      subscriber: { botId: BOT_A, botName: 'DemoBot', chat: 'home' },
+      target: { docUrl: DOC_URL, docToken: 'doxcnB2Expired03', docType: 'docx', docTitle: 'Past ExpiresAt' },
+      filter: {}
+    },
+    {
+      id: 'SUB-B2-4',
+      active: true,
+      createdAt: '2026-04-01T00:00:00.000Z',
+      expiresAt: '2026-06-01T00:00:00.000Z',
+      subscriber: { botId: BOT_A, botName: 'DemoBot', chat: 'home' },
+      target: { docUrl: DOC_URL, docToken: 'doxcnB2Note00004', docType: 'docx', docTitle: 'Filter Note Doc' },
+      filter: { note: 'migrated from filter.note', excludeAiMarkedReplies: true }
+    }
+  ]
+  for (const item of fixtures) {
+    writeFileSync(join(legacyDir, `${item.id}.json`), JSON.stringify(item, null, 2))
+  }
+
+  // Default import skips disabled & time-expired rows (only SUB-B2-4 is active)
+  const dry = await importDocSubs({ store: state.subscriptions, fromDir: legacyDir, includeInactive: false, dryRun: true, now: BASE_NOW })
+  assert.equal(dry.eligible, 1)
+  assert.equal(dry.skippedInactive, 3)
+
+  // Import all with includeInactive=true
+  const imp = await importDocSubs({ store: state.subscriptions, fromDir: legacyDir, includeInactive: true, dryRun: false, now: BASE_NOW })
+  assert.equal(imp.inserted, 4)
+  assert.equal(state.subscriptions.getDocSubscription('SUB-B2-1').status, 'paused')
+  assert.equal(state.subscriptions.getDocSubscription('SUB-B2-2').status, 'paused')
+  assert.equal(state.subscriptions.getDocSubscription('SUB-B2-3').status, 'expired')
+
+  const sub4 = state.subscriptions.getDocSubscription('SUB-B2-4')
+  assert.equal(sub4.status, 'active')
+  assert.equal(sub4.note, 'migrated from filter.note')
+  assert.equal(sub4.docState.filter.note, 'migrated from filter.note')
+
+  // Updating note keeps subscriptions.note and filter.note in sync
+  state.subscriptions.update(BOT_A, 'SUB-B2-4', { note: 'updated note' }, BASE_NOW + 1000)
+  const sub4Updated = state.subscriptions.getDocSubscription('SUB-B2-4')
+  assert.equal(sub4Updated.note, 'updated note')
+  assert.equal(sub4Updated.docState.filter.note, 'updated note')
+
+  // Export emits boolean active matching status for all 4 rows
+  const exp = exportDocSubs({ store: state.subscriptions, toDir: exportDir, includeInactive: true, dryRun: false })
+  assert.equal(exp.exported, 4)
+  const e1 = JSON.parse(readFileSync(join(exportDir, 'SUB-B2-1.json'), 'utf8'))
+  const e2 = JSON.parse(readFileSync(join(exportDir, 'SUB-B2-2.json'), 'utf8'))
+  const e3 = JSON.parse(readFileSync(join(exportDir, 'SUB-B2-3.json'), 'utf8'))
+  const e4 = JSON.parse(readFileSync(join(exportDir, 'SUB-B2-4.json'), 'utf8'))
+  assert.equal(e1.active, false)
+  assert.equal(e1.status, 'paused')
+  assert.equal(e2.active, false)
+  assert.equal(e2.status, 'paused')
+  assert.equal(e3.active, false)
+  assert.equal(e3.status, 'expired')
+  assert.equal(e4.active, true)
+  assert.equal(e4.status, 'active')
+  assert.equal(e4.note, 'updated note')
+  assert.equal(e4.filter.note, 'updated note')
+
+  // Clearing note on non-permanent doc sub clears filter.note as well
+  state.subscriptions.update(BOT_A, 'SUB-B2-4', { note: '' }, BASE_NOW + 2000)
+  const sub4Cleared = state.subscriptions.getDocSubscription('SUB-B2-4')
+  assert.equal(sub4Cleared.note, '')
+  assert.equal(Object.hasOwn(sub4Cleared.docState.filter, 'note'), false)
+})
+
+test('B3 regression: all 9 canonical long filter keys survive import, sub-update override & clear, evaluateDocSubscription, and export', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mh-r1-b3-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  writeFileSync(join(dir, 'config.local.json'), JSON.stringify({}))
+  const legacyDir = join(dir, 'legacy')
+  const exportDir = join(dir, 'exported')
+  mkdirSync(legacyDir, { recursive: true })
+
+  const legacyFixture = {
+    id: 'SUB-B3-ALL9',
+    active: true,
+    status: 'active',
+    createdAt: '2026-04-01T00:00:00.000Z',
+    expiresAt: '2027-06-01T00:00:00.000Z',
+    subscriber: { botId: BOT_A, botName: 'FilterBot', chat: 'home' },
+    target: { docUrl: DOC_URL, docToken: DOC_TOKEN, docType: 'docx', docTitle: 'All 9 Filters' },
+    filter: {
+      excludeAiMarkedReplies: true,
+      watchReplyEdits: true,
+      onlyUserIds: ['ou_only_1'],
+      excludeUserIds: ['ou_ex_1'],
+      excludeTextPrefixes: ['[BOT]'],
+      excludeTextSuffixes: ['[END]'],
+      onlyCommentIds: ['c_only'],
+      alsoUserIds: ['ou_also_1'],
+      ignoreEditorIds: ['ou_ed_1']
+    },
+    seenCommentIds: [],
+    seenReplyIds: []
+  }
+  writeFileSync(join(legacyDir, 'SUB-B3-ALL9.json'), JSON.stringify(legacyFixture, null, 2))
+
+  const runOp = async (argv) => {
+    const out = []
+    await executeOperation(parseSubscriptionArgs(argv), {
+      root: dir,
+      signal: new AbortController().signal,
+      print: (line) => out.push(line),
+      orcaClient: () => ({
+        identify: async () => ({ id: BOT_A, name: 'FilterBot' }),
+        listBots: async () => ({ ok: true, bots: [{ id: BOT_A, name: 'FilterBot' }] })
+      })
+    })
+    return out.join('\n')
+  }
+
+  await runOp(['import-doc-subs', '--from', legacyDir, '--json'])
+
+  // Override & clear all 9 filters via CLI sub-update
+  await runOp([
+    'sub-update', 'SUB-B3-ALL9', '--bot', 'FilterBot',
+    '--no-exclude-ai', '--no-watch-edits',
+    '--only-users', '', '--exclude-users', '',
+    '--exclude-prefixes', '', '--exclude-suffixes', '',
+    '--only-comments', '', '--also-users', '', '--ignore-editors', '',
+    '--json'
+  ])
+
+  const shown = JSON.parse(await runOp(['sub-show', 'SUB-B3-ALL9', '--bot', 'FilterBot', '--json']))
+  const shortAliases = Object.keys(DOC_FILTER_ALIAS_TO_CANONICAL)
+  for (const alias of shortAliases) {
+    assert.equal(Object.hasOwn(shown.docFilter, alias), false, `short alias ${alias} must never exist in docFilter`)
+  }
+  assert.equal(shown.docFilter.excludeAiMarkedReplies, false)
+  assert.equal(shown.docFilter.watchReplyEdits, false)
+  assert.deepEqual(shown.docFilter.onlyUserIds, [])
+  assert.deepEqual(shown.docFilter.excludeUserIds, [])
+  assert.deepEqual(shown.docFilter.excludeTextPrefixes, [])
+  assert.deepEqual(shown.docFilter.excludeTextSuffixes, [])
+  assert.deepEqual(shown.docFilter.onlyCommentIds, [])
+  assert.deepEqual(shown.docFilter.alsoUserIds, [])
+  assert.deepEqual(shown.docFilter.ignoreEditorIds, [])
+
+  // Engine evaluation reflects cleared filters immediately
+  const state = openState(join(dir, '.bridge'), false, false)
+  try {
+    const updatedSub = state.subscriptions.getDocSubscription('SUB-B3-ALL9')
+    const evalRes = await evaluateDocSubscription(updatedSub, {
+      runLark: makeMockRunLark({
+        comments: [
+          makeComment('c_other', [
+            makeReply('r_ai_now_allowed', {
+              userId: 'ou_ex_1',
+              text: '[BOT] hello [END] (AI回复)'
+            })
+          ])
+        ]
+      }),
+      nowMs: BASE_NOW
+    })
+    assert.equal(evalRes.matches.length, 1, 'cleared filters must allow previously excluded reply')
+    assert.equal(evalRes.matches[0].reply_id, 'r_ai_now_allowed')
+
+    // Export writes 100% canonical long keys and zero short aliases
+    exportDocSubs({ store: state.subscriptions, toDir: exportDir, includeInactive: true, dryRun: false })
+  } finally {
+    state.close()
+  }
+
+  const exported = JSON.parse(readFileSync(join(exportDir, 'SUB-B3-ALL9.json'), 'utf8'))
+  for (const alias of shortAliases) {
+    assert.equal(Object.hasOwn(exported.filter, alias), false, `exported filter must not contain short alias ${alias}`)
+  }
+  assert.equal(exported.filter.excludeAiMarkedReplies, false)
+  assert.equal(exported.filter.watchReplyEdits, false)
+  assert.deepEqual(exported.filter.onlyUserIds, [])
+  assert.deepEqual(exported.filter.ignoreEditorIds, [])
+})
+
+test('B4 regression: imported --item sub with chat="home" normalizes delivery_chat=NULL and deduplicates with sub --doc --item', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mh-r1-b4-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  writeFileSync(join(dir, 'config.local.json'), JSON.stringify({}))
+  const legacyDir = join(dir, 'legacy')
+  const exportDir = join(dir, 'exported')
+  mkdirSync(legacyDir, { recursive: true })
+
+  writeFileSync(join(legacyDir, 'SUB-ITEM-42.json'), JSON.stringify({
+    id: 'SUB-ITEM-42',
+    active: true,
+    createdAt: '2026-04-01T00:00:00.000Z',
+    expiresAt: '2027-06-01T00:00:00.000Z',
+    subscriber: { botId: BOT_A, botName: 'ItemBot', chat: 'home', itemNumber: 42 },
+    target: { docUrl: DOC_URL, docToken: DOC_TOKEN, docType: 'docx', docTitle: 'Item Bound Doc' },
+    filter: {},
+    seenCommentIds: ['c1'],
+    seenReplyIds: ['r1']
+  }, null, 2))
+
+  const runOp = async (argv) => {
+    const out = []
+    await executeOperation(parseSubscriptionArgs(argv), {
+      root: dir,
+      signal: new AbortController().signal,
+      print: (line) => out.push(line),
+      larkClient: () => ({
+        run: async () => ({ code: 0, data: { items: [], has_more: false } }),
+        docMeta: async () => ({ title: 'Item Bound Doc', url: DOC_URL })
+      }),
+      orcaClient: () => ({
+        identify: async () => ({ id: BOT_A, name: 'ItemBot' }),
+        listBots: async () => ({ ok: true, bots: [{ id: BOT_A, name: 'ItemBot' }] })
+      })
+    })
+    return out.join('\n')
+  }
+
+  await runOp(['import-doc-subs', '--from', legacyDir, '--json'])
+
+  // Re-subscribing with --item 42 (with or without --chat home) MUST reuse the same row
+  const reused1 = JSON.parse(await runOp(['sub', '--doc', DOC_URL, '--bot', 'ItemBot', '--item', '42', '--no-baseline', '--json']))
+  const reused2 = JSON.parse(await runOp(['sub', '--doc', DOC_URL, '--bot', 'ItemBot', '--item', '42', '--chat', 'home', '--no-baseline', '--json']))
+  assert.equal(reused1.legacyId, 'SUB-ITEM-42')
+  assert.equal(reused2.id, reused1.id)
+  assert.equal(reused1.delivery.chat, null)
+  assert.equal(reused1.delivery.itemNumber, 42)
+
+  const listed = JSON.parse(await runOp(['subs', '--bot', 'ItemBot', '--kind', 'doc', '--json']))
+  assert.equal(listed.subscriptions.length, 1, 'must NOT create duplicate active subscription for same doc + item')
+
+  await runOp(['export-doc-subs', '--to', exportDir, '--json'])
+  const exported = JSON.parse(readFileSync(join(exportDir, 'SUB-ITEM-42.json'), 'utf8'))
+  assert.equal(exported.subscriber.chat, 'home')
+  assert.equal(exported.subscriber.itemNumber, 42)
+})
+
+test('N1 regression: mixed outage (rate_limit/transient + doc_inaccessible >= 50%) trips systemic guard and blocks retirement', async (t) => {
+  const { state } = openTempState(t)
+  const ids = []
+  for (let i = 1; i <= 8; i += 1) {
+    ids.push(addDocToStore(state.subscriptions, {
+      legacyId: `SUB-N1-${i}`,
+      doc: { docToken: `doxcnN1Doc${String(i).padStart(4, '0')}` }
+    }))
+  }
+  // Pre-seed two subscriptions at 4 errors over 4h (1 away from retirement)
+  for (const id of [ids[0], ids[1]]) {
+    state.subscriptions._db.prepare(`
+      UPDATE subscriptions SET consecutive_doc_errors = 4, first_doc_error_at = ? WHERE id = ?
+    `).run(BASE_NOW - 4 * HOUR_MS, id)
+  }
+
+  const lark = {
+    run: async (_op, args) => {
+      const tokenArg = args[args.indexOf('--params') + 1]
+      const token = JSON.parse(tokenArg).file_token
+      if (token === 'doxcnN1Doc0001' || token === 'doxcnN1Doc0002') {
+        throw new LarkError('permission denied 1061005', 'invalid', 'api', { upstreamCode: 1061005, httpStatus: 403 })
+      }
+      if (token === 'doxcnN1Doc0003' || token === 'doxcnN1Doc0004' || token === 'doxcnN1Doc0005') {
+        throw new LarkError('429 rate_limit', 'transient', 'rate_limit', { httpStatus: 429 })
+      }
+      return { code: 0, data: { items: [], has_more: false } }
+    },
+    auth: async () => ({ ownerId: 'ou_owner', valid: true })
+  }
+
+  const report = await runDocPollCycle({
+    state,
+    lark,
+    directWaker: { deliver: async () => ({ ok: true, receipt: { messageId: 'unused' } }) },
+    manual: true,
+    now: () => BASE_NOW
+  })
+  assert.equal(report.ok, true)
+  assert.equal(report.polledCount, 8)
+
+  // 5/8 = 62.5% total read errors trips global guard -> neither doc_inaccessible sub is retired or incremented
+  for (const id of [ids[0], ids[1]]) {
+    const row = state.subscriptions.getDocSubscription(id)
+    assert.equal(row.status, 'active')
+    assert.equal(row.consecutive_doc_errors, 4)
+  }
+})
+
+test('N2 regression: delivery gets fresh timeout signal and delivery failure clears consecutive_doc_errors while preserving last_error', async (t) => {
+  const { state } = openTempState(t)
+  const subId = addDocToStore(state.subscriptions, {
+    legacyId: 'SUB-N2-1',
+    doc: { docToken: DOC_TOKEN }
+  })
+  // Seed historical doc errors prior to successful read + failed delivery
+  state.subscriptions._db.prepare(`
+    UPDATE subscriptions SET
+      consecutive_doc_errors = 3,
+      first_doc_error_at = ?,
+      last_error = 'old 403 error',
+      last_error_kind = 'doc_inaccessible'
+    WHERE id = ?
+  `).run(BASE_NOW - 2 * HOUR_MS, subId)
+
+  let readSignal = null
+  let deliverSignal = null
+  const mockLark = makeMockRunLark({
+    comments: [makeComment('c_n2', [makeReply('r_n2', { text: 'new reply' })])]
+  })
+  const lark = {
+    run: async (_op, args, opts) => {
+      readSignal = opts?.signal ?? null
+      return mockLark(args, opts)
+    }
+  }
+  const directWaker = {
+    deliver: async ({ signal }) => {
+      deliverSignal = signal
+      return { ok: false, errorKind: 'transient', error: 'orca runtime unreachable' }
+    }
+  }
+
+  const report = await runDocPollCycle({
+    state,
+    lark,
+    directWaker,
+    manual: true,
+    now: () => BASE_NOW
+  })
+  assert.equal(report.results[0].status, 'delivery_failed')
+  assert.ok(readSignal && deliverSignal)
+  assert.notEqual(deliverSignal, readSignal, 'delivery must receive a fresh independent timeout signal')
+  assert.equal(deliverSignal.aborted, false)
+
+  const after = state.subscriptions.getDocSubscription(subId)
+  assert.equal(after.consecutive_doc_errors, 0, 'successful doc read must clear historical consecutive_doc_errors')
+  assert.equal(after.first_doc_error_at, null)
+  assert.equal(after.consecutive_delivery_errors, 0, 'transient delivery failure does not increment target_gone counter')
+  assert.equal(after.last_error_kind, 'transient')
+  assert.match(after.last_error, /orca runtime unreachable/)
+})
+
+test('N3 regression: sub-update syncs types on watch-* toggle and blocks clearing --note on permanent sub', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mh-r1-n3-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  writeFileSync(join(dir, 'config.local.json'), JSON.stringify({}))
+
+  const runOp = async (argv) => {
+    const out = []
+    await executeOperation(parseSubscriptionArgs(argv), {
+      root: dir,
+      signal: new AbortController().signal,
+      print: (line) => out.push(line),
+      larkClient: () => ({
+        run: async () => ({ code: 0, data: { items: [], has_more: false } }),
+        docMeta: async () => ({ title: 'Watch Sync Doc', url: DOC_URL })
+      }),
+      orcaClient: () => ({ identify: async () => ({ id: BOT_A, name: 'WatchBot' }) })
+    })
+    return out.join('\n')
+  }
+
+  const created = JSON.parse(await runOp(['sub', '--doc', DOC_URL, '--bot', 'WatchBot', '--no-baseline', '--json']))
+  const show1 = JSON.parse(await runOp(['sub-show', String(created.id), '--bot', 'WatchBot', '--json']))
+  assert.deepEqual(show1.types, ['doc_comment', 'doc_reply'])
+
+  await runOp(['sub-update', String(created.id), '--bot', 'WatchBot', '--watch-shares', '--watch-body-revisions', '--watch-cells'])
+  const show2 = JSON.parse(await runOp(['sub-show', String(created.id), '--bot', 'WatchBot', '--json']))
+  assert.ok(show2.types.includes('doc_share'))
+  assert.ok(show2.types.includes('doc_body'))
+  assert.ok(show2.types.includes('doc_cell'))
+
+  await runOp(['sub-update', String(created.id), '--bot', 'WatchBot', '--no-watch-shares', '--no-watch-cells'])
+  const show3 = JSON.parse(await runOp(['sub-show', String(created.id), '--bot', 'WatchBot', '--json']))
+  assert.equal(show3.types.includes('doc_share'), false)
+  assert.equal(show3.types.includes('doc_cell'), false)
+  assert.equal(show3.types.includes('doc_body'), true)
+
+  // Convert to permanent with note, then verify clearing --note is blocked
+  await runOp(['sub-update', String(created.id), '--bot', 'WatchBot', '--until', 'none', '--note', 'permanent reason'])
+  await assert.rejects(
+    runOp(['sub-update', String(created.id), '--bot', 'WatchBot', '--note', '']),
+    /--note/
+  )
+  await assert.rejects(
+    runOp(['sub-update', String(created.id), '--bot', 'WatchBot', '--note', '   ']),
+    /--note/
+  )
+})
+
+test('N4 regression: reportLoginExpired honors watchLogin=false and openState initializes subscriptions-snapshot.json on v1->v2 upgrade', async (t) => {
+  // Part A: watchLogin=false records login status but does not send login_expired notices or set loginExpiry
+  const { state } = openTempState(t)
+  const notices = []
+  const checker = createChecker({
+    state,
+    routes: [{ name: 'default', types: null, chats: null, post: async (p) => { notices.push(p); return { ok: true } } }],
+    watchLogin: false,
+    signal: new AbortController().signal,
+    log: () => {},
+    now: () => BASE_NOW
+  })
+  const res = await checker.reportLoginExpired(BASE_NOW, { errorKind: 'auth', error: 'token expired' })
+  assert.equal(res.loginExpired, true)
+  assert.equal(state.get('login')?.status, 'invalid')
+  assert.equal(state.get('loginExpiry'), null)
+  assert.equal(notices.length, 0)
+
+  // Part B: v1->v2 upgrade writes initial subscriptions-snapshot.json immediately on openState
+  const v1Dir = mkdtempSync(join(tmpdir(), 'mh-r1-n4-'))
+  let upgradedState
+  t.after(() => {
+    try { upgradedState?.close() } catch {}
+    rmSync(v1Dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+  const rawDb = new DatabaseSync(join(v1Dir, 'state.sqlite'))
+  rawDb.exec(`
+    CREATE TABLE subscription_automations (bot_id TEXT PRIMARY KEY, bot TEXT NOT NULL, automation_id TEXT NOT NULL, chat_session_id TEXT NOT NULL);
+    INSERT INTO subscription_automations VALUES ('${BOT_A}', 'LegacyV1Bot', '${CHAT_ID}', 'sess-1');
+    CREATE TABLE subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      bot_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      target TEXT NOT NULL,
+      chat_id TEXT,
+      thread_id TEXT,
+      root_id TEXT,
+      types TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      cursor INTEGER NOT NULL,
+      expires_at INTEGER,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO subscriptions (bot_id, kind, target, chat_id, types, started_at, cursor, expires_at, note)
+    VALUES ('${BOT_A}', 'chat', 'oc_v1_chat_01', 'oc_v1_chat_01', '["chat_update"]', ${BASE_NOW}, ${BASE_NOW}, NULL, 'v1 row');
+  `)
+  rawDb.close()
+  assert.equal(existsSync(join(v1Dir, 'subscriptions-snapshot.json')), false)
+
+  upgradedState = openState(v1Dir, true, false)
+  const snapPath = join(v1Dir, 'subscriptions-snapshot.json')
+  assert.equal(existsSync(snapPath), true, 'openState must initialize subscriptions-snapshot.json immediately after v1->v2 upgrade')
+  const snap = JSON.parse(readFileSync(snapPath, 'utf8'))
+  assert.equal(snap.subscriptions.length, 1)
+  assert.equal(snap.subscriptions[0].target.chatId, 'oc_v1_chat_01')
+})
+
+test('N5 regression: legacy_id normalizes to uppercase and COLLATE NOCASE unique index blocks case variants', (t) => {
+  const { state } = openTempState(t)
+  const id = addDocToStore(state.subscriptions, {
+    legacyId: 'sub-mixed-01',
+    doc: { docToken: 'doxcnCase001' }
+  })
+  const row = state.subscriptions.getDocSubscription(id)
+  assert.equal(row.legacy_id, 'SUB-MIXED-01')
+
+  // Case-variant duplicate rejected via store API
+  assert.throws(
+    () => addDocToStore(state.subscriptions, {
+      legacyId: 'Sub-Mixed-01',
+      doc: { docToken: 'doxcnCase002' }
+    }),
+    /冲突|已存在/
+  )
+
+  // And also rejected directly by SQLite COLLATE NOCASE unique index
+  assert.throws(() => {
+    state.subscriptions._db.prepare(`
+      INSERT INTO subscriptions (
+        legacy_id, bot_id, kind, target, types, started_at, cursor, note,
+        delivery_mode, delivery_chat, notify_type, status, created_at, updated_at, last_activity_at
+      ) VALUES ('sub-mixed-01', ?, 'doc', 'doxcnCase003', '["doc_comment"]', ?, ?, '', 'direct_handoff', 'home', 'handoff', 'active', ?, ?, ?)
+    `).run(BOT_A, BASE_NOW, BASE_NOW, BASE_NOW, BASE_NOW, BASE_NOW)
+  })
+})
+
+test('N6 regression: new sub --doc defaults excludeAiMarkedReplies=true, --no-exclude-ai / --exclude-ai=false disable it, import preserves legacy filter verbatim', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mh-r1-n6-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  writeFileSync(join(dir, 'config.local.json'), JSON.stringify({}))
+  const legacyDir = join(dir, 'legacy')
+  mkdirSync(legacyDir, { recursive: true })
+
+  writeFileSync(join(legacyDir, 'SUB-N6-IMP.json'), JSON.stringify({
+    id: 'SUB-N6-IMP',
+    active: true,
+    createdAt: '2026-04-01T00:00:00.000Z',
+    expiresAt: '2027-06-01T00:00:00.000Z',
+    subscriber: { botId: BOT_A, botName: 'AiDefaultBot', chat: 'home' },
+    target: { docUrl: 'https://example.feishu.cn/docx/doxcnN6Imp001', docToken: 'doxcnN6Imp001', docType: 'docx', docTitle: 'Imported Empty Filter' },
+    filter: {}
+  }))
+
+  const runOp = async (argv) => {
+    const out = []
+    await executeOperation(parseSubscriptionArgs(argv), {
+      root: dir,
+      signal: new AbortController().signal,
+      print: (line) => out.push(line),
+      larkClient: () => ({
+        run: async () => ({ code: 0, data: { items: [], has_more: false } }),
+        docMeta: async () => ({ title: 'AI Default Doc', url: DOC_URL })
+      }),
+      orcaClient: () => ({
+        identify: async () => ({ id: BOT_A, name: 'AiDefaultBot' }),
+        listBots: async () => ({ ok: true, bots: [{ id: BOT_A, name: 'AiDefaultBot' }] })
+      })
+    })
+    return out.join('\n')
+  }
+
+  // 1) Default new sub --doc sets excludeAiMarkedReplies: true
+  const s1 = JSON.parse(await runOp(['sub', '--doc', 'https://example.feishu.cn/docx/doxcnN6Def001', '--bot', 'AiDefaultBot', '--no-baseline', '--json']))
+  const show1 = JSON.parse(await runOp(['sub-show', String(s1.id), '--bot', 'AiDefaultBot', '--json']))
+  assert.equal(show1.docFilter.excludeAiMarkedReplies, true)
+
+  // 2) --no-exclude-ai disables it
+  const s2 = JSON.parse(await runOp(['sub', '--doc', 'https://example.feishu.cn/docx/doxcnN6Def002', '--bot', 'AiDefaultBot', '--no-exclude-ai', '--no-baseline', '--json']))
+  const show2 = JSON.parse(await runOp(['sub-show', String(s2.id), '--bot', 'AiDefaultBot', '--json']))
+  assert.equal(show2.docFilter.excludeAiMarkedReplies, false)
+
+  // 3) --exclude-ai=false disables it
+  const s3 = JSON.parse(await runOp(['sub', '--doc', 'https://example.feishu.cn/docx/doxcnN6Def003', '--bot', 'AiDefaultBot', '--exclude-ai=false', '--no-baseline', '--json']))
+  const show3 = JSON.parse(await runOp(['sub-show', String(s3.id), '--bot', 'AiDefaultBot', '--json']))
+  assert.equal(show3.docFilter.excludeAiMarkedReplies, false)
+
+  // 4) --exclude-ai=true explicitly enables it
+  const s4 = JSON.parse(await runOp(['sub', '--doc', 'https://example.feishu.cn/docx/doxcnN6Def004', '--bot', 'AiDefaultBot', '--exclude-ai=true', '--no-baseline', '--json']))
+  const show4 = JSON.parse(await runOp(['sub-show', String(s4.id), '--bot', 'AiDefaultBot', '--json']))
+  assert.equal(show4.docFilter.excludeAiMarkedReplies, true)
+
+  // 5) import-doc-subs preserves empty legacy filter verbatim (does NOT inject excludeAiMarkedReplies)
+  await runOp(['import-doc-subs', '--from', legacyDir, '--json'])
+  const showImp = JSON.parse(await runOp(['sub-show', 'SUB-N6-IMP', '--bot', 'AiDefaultBot', '--json']))
+  assert.deepEqual(showImp.docFilter, {})
 })
