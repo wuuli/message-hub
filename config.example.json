@@ -21,5 +21,22 @@
   "batchMaxMessages": 10,
   "larkCliEntry": "",
   "larkProfile": "",
-  "maxTrackedTopics": 30
+  "maxTrackedTopics": 30,
+  "docPoll": {
+    "enabled": false,
+    "intervalSeconds": 300,
+    "maxConcurrency": 1,
+    "perSubTimeoutSeconds": 30
+  },
+  "subscriptionGc": {
+    "enabled": true,
+    "intervalHours": 6,
+    "defaultTtlDays": 14,
+    "itemClosedGraceDays": 3,
+    "docErrorThreshold": 5,
+    "deliveryErrorThreshold": 5,
+    "purgeAfterDays": 30,
+    "silentWarnDays": 30,
+    "auditRetentionDays": 90
+  }
 }

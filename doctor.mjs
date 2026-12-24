@@ -150,18 +150,80 @@ export async function doctor({ root, signal, backgroundStatus, readLastRound, re
     add('watch_chat', `监听群 #${index + 1}`, ok, next)
   }
 
+  let lastDocPollAt = null
+  let gcLastRunAt = null
   if (!config?.botSource && readSubscriptions && nodeOk) {
     try {
-      const { subscriptions, problems } = await readSubscriptions(now())
-      add('subscriptions', 'bot 订阅', true, `${subscriptions.length} 条。`,
-        { count: subscriptions.length })
-      for (const row of subscriptions) add('subscription', '订阅明细', true, describeSubscription(row))
+      const currentTime = now()
+      const silentWarnDays = config?.subscriptionGc?.silentWarnDays ?? 30
+      const result = await readSubscriptions(currentTime, { silentWarnDays })
+      const subscriptions = result?.subscriptions ?? []
+      const problems = result?.problems ?? []
+      lastDocPollAt = result?.lastDocPollAt ?? null
+      gcLastRunAt = result?.gcLastRunAt ?? result?.summary?.gcLastRunAt ?? null
+      const summary = result?.summary ?? {
+        byKind: {
+          chat: subscriptions.filter((row) => row.kind === 'chat').length,
+          thread: subscriptions.filter((row) => row.kind === 'thread').length,
+          doc: subscriptions.filter((row) => row.kind === 'doc').length
+        },
+        byStatus: {
+          active: subscriptions.length,
+          paused: 0,
+          expired: 0,
+          retired_item_closed: 0,
+          retired_target_gone: 0,
+          retired_doc_inaccessible: 0
+        },
+        active: {
+          total: subscriptions.length,
+          chat: subscriptions.filter((row) => row.kind === 'chat').length,
+          thread: subscriptions.filter((row) => row.kind === 'thread').length,
+          doc: subscriptions.filter((row) => row.kind === 'doc').length
+        },
+        paused: 0,
+        retiredPendingPurge: 0,
+        expiring48h: 0,
+        silent30d: 0,
+        permanentNoTtl: subscriptions.filter((row) => row.expires_at == null).length,
+        withErrors: 0,
+        recentRetired7d: 0,
+        gcLastRunAt
+      }
+      add('subscriptions', 'bot 订阅', true,
+        `${subscriptions.length} 条（群 ${summary.byKind.chat}、话题 ${summary.byKind.thread}、文档 ${summary.byKind.doc}）。`,
+        { count: subscriptions.length, ...summary })
+      for (const row of subscriptions) add('subscription', '订阅明细', true, describeSubscription(row, currentTime))
+      if (summary.expiring48h > 0) {
+        add('subscription_expiring', '即将到期订阅', false,
+          `${summary.expiring48h} 条订阅将在 48 小时内到期，请及时续期。`,
+          { severity: 'warning', count: summary.expiring48h })
+      }
+      if (summary.silent30d > 0) {
+        add('subscription_silent', '长期无活动订阅', false,
+          `${summary.silent30d} 条活跃订阅已超过 ${silentWarnDays} 天无活动，仅作提醒，不会自动清理。`,
+          { severity: 'warning', count: summary.silent30d, silentWarnDays })
+      }
       for (const { bot, problem } of problems) {
         add('subscription_wake', `${bot} 订阅叫醒`, false, subscriptionProblem(problem), { severity: 'warning', problem })
       }
     } catch {
       add('subscriptions', 'bot 订阅', false, '无法读取 message-hub 订阅状态。')
     }
+  }
+  if (!config?.botSource && config) {
+    const docPoll = config.docPoll
+    add('doc_poll', '文档评论轮询', true,
+      docPoll.enabled
+        ? `已开启（每 ${docPoll.intervalSeconds} 秒），最近轮询 ${lastDocPollAt ?? '尚无记录'}。`
+        : '未开启（默认关闭）。',
+      { enabled: docPoll.enabled, intervalSeconds: docPoll.intervalSeconds, lastDocPollAt })
+    const gc = config.subscriptionGc
+    add('subscription_gc', '订阅自动巡检', true,
+      gc.enabled
+        ? `已开启（每 ${gc.intervalHours} 小时，默认 TTL ${gc.defaultTtlDays} 天），上次巡检 ${gcLastRunAt ?? '尚无记录'}。`
+        : '已关闭。',
+      { enabled: gc.enabled, intervalHours: gc.intervalHours, defaultTtlDays: gc.defaultTtlDays, gcLastRunAt })
   }
 
   if (platform === 'win32') {

@@ -10,9 +10,12 @@ import { createLark, findLarkEntry, LarkError } from './lark.mjs'
 import { recentUnexpectedErrors } from './log.mjs'
 import { findOrcaEntry } from './orca-history.mjs'
 import { createOrcaDelivery } from './orca-delivery.mjs'
-import { BOT_EVENT_TYPES, USER_EVENT_TYPES } from './routes.mjs'
-import { describeSubscription, resolveSubscription } from './subscription-cli.mjs'
+import { BOT_EVENT_TYPES, isAutomationId, USER_EVENT_TYPES } from './routes.mjs'
+import { isDocInput, isDocToken, parseDocInput } from './sources/lark-cli/targets.mjs'
+import { describeSubscription, resolveSubscription, resolveSubscriptionTypes } from './subscription-cli.mjs'
 import { createSubscriptionOrca, subscriptionProblem } from './subscription-orca.mjs'
+import { defaultExpiresAt, formatSchemaV1Item } from './subscriptions.mjs'
+import { runSubscriptionGc } from './subscription-gc.mjs'
 import { openState } from './state.mjs'
 import { acknowledgeUpdate } from './updates.mjs'
 import { markStatus } from './status-reactions.mjs'
@@ -84,9 +87,9 @@ async function status(state, config, signal, print, larkClient) {
     print(`跟踪话题 ${topics.length} 个`)
     print(`最近 chat_update ${state?.get('lastChatUpdate') ?? '尚无记录'}`)
     print(`最近 thread_update ${state?.get('lastThreadUpdate') ?? '尚无记录'}`)
-    const subscriptions = state?.subscriptions.list(now) ?? []
+    const subscriptions = state?.subscriptions.query({ now, status: 'active' }) ?? []
     print(`bot 订阅 ${subscriptions.length} 条`)
-    for (const row of subscriptions) print(`  ${describeSubscription(row)}`)
+    for (const row of subscriptions) print(`  ${describeSubscription(row, now)}`)
     for (const { bot, problem } of state?.subscriptions.problems() ?? []) {
       print(`  ${bot} ${subscriptionProblem(problem)}`)
     }
@@ -171,9 +174,19 @@ export async function executeOperation(args, { root, signal, print = console.log
       readBotConnection: (key = 'botConnection') => readState((state) => state?.get(key)),
       readLastRound: () => readState((state) => state?.get('lastRoundAt')),
       readVerification: (route, now) => readState((state) => state?.verificationCounts(route, now)),
-      readSubscriptions: (now) => readState((state) => ({
-        subscriptions: state?.subscriptions.list(now) ?? [], problems: state?.subscriptions.problems() ?? []
-      })),
+      readSubscriptions: (now, opts) => readState((state) => {
+        if (!state) return { subscriptions: [], problems: [], summary: null, lastDocPollAt: null, gcLastRunAt: null }
+        const gcLastRunAt = state.get('lastSubscriptionGcAt') ?? null
+        const lastDocPollAt = state.get('lastDocPollAt') ?? null
+        const silentWarnDays = opts?.silentWarnDays ?? 30
+        return {
+          subscriptions: state.subscriptions.query({ now, status: 'active' }),
+          problems: state.subscriptions.problems(),
+          summary: state.subscriptions.summary(now, { silentWarnDays, gcLastRunAt }),
+          lastDocPollAt,
+          gcLastRunAt
+        }
+      }),
       readUnexpectedErrors: (now) => recentUnexpectedErrors(logPath, now)
     })
     if (args.json) print(JSON.stringify(result, null, 2))
@@ -198,32 +211,288 @@ export async function executeOperation(args, { root, signal, print = console.log
     if (hasMore) print('还有其他候选，请缩小群名关键词。')
     return
   }
-  if (['wake', 'sub', 'unsub', 'subs', 'inbox'].includes(command)) {
+  if (['wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox'].includes(command)) {
     const config = configure(readLocalConfig(root) ?? {})
     if (config.botSource) throw new InputError('机器人来源不支持轮询订阅。')
+    const actor = mcp ? 'mcp' : 'cli'
+    const extractBotUuid = (selector) => {
+      if (typeof selector !== 'string') return null
+      const trimmed = selector.trim()
+      const stripped = trimmed.startsWith('bot:') ? trimmed.slice(4) : trimmed
+      return isAutomationId(stripped) ? stripped.toLowerCase() : null
+    }
+    const extractOfflineDocToken = (raw) => {
+      if (!raw) return null
+      const trimmed = raw.trim()
+      if (isDocToken(trimmed)) return trimmed
+      const parsed = parseDocInput(trimmed)
+      return parsed.docToken ?? parsed.wikiToken
+    }
+
+    if (command === 'subs') {
+      let botId = null
+      if (!args.allBots) {
+        botId = extractBotUuid(args.bot)
+        if (!botId) {
+          const bot = await orcaClient(config, signal).identify(args.bot)
+          botId = bot.id
+        }
+      }
+      const docToken = extractOfflineDocToken(args.doc)
+      const state = openState(stateDirectory, false, false)
+      try {
+        const now = Date.now()
+        const filter = {
+          botId,
+          kind: args.kind,
+          status: args.status,
+          docToken,
+          itemNumber: args.item,
+          silentWarnDays: config.subscriptionGc.silentWarnDays
+        }
+        if (args.json) {
+          const payload = state?.subscriptions
+            ? state.subscriptions.snapshotPayload(now, filter)
+            : { schemaVersion: 1, source: 'message-hub', generatedAt: new Date(now).toISOString(), subscriptions: [] }
+          print(JSON.stringify(payload, null, 2))
+        } else {
+          const rows = state?.subscriptions?.query({ now, ...filter }) ?? []
+          print(rows.map((row) => describeSubscription(row, now)).join('\n') || '暂无订阅。')
+        }
+      } finally {
+        state?.close()
+      }
+      return
+    }
+
+    if (command === 'sub-show') {
+      let botId = null
+      if (!args.allBots) {
+        botId = extractBotUuid(args.bot)
+        if (!botId) {
+          const bot = await orcaClient(config, signal).identify(args.bot)
+          botId = bot.id
+        }
+      }
+      const state = openState(stateDirectory, false, false)
+      try {
+        const now = Date.now()
+        const row = state?.subscriptions?.findByIdOrLegacy(args.target, botId)
+        if (!row) throw new InputError('未找到对应的订阅。')
+        if (args.json) {
+          const base = formatSchemaV1Item(row, now, { silentWarnDays: config.subscriptionGc.silentWarnDays })
+          const detail = {
+            ...base,
+            types: row.types,
+            note: row.note,
+            ...(row.kind === 'doc' ? {
+              sheetId: row.sheet_id ?? null,
+              docFilter: row.filter_json ? JSON.parse(row.filter_json) : {},
+              includeFields: row.include_fields_json ? JSON.parse(row.include_fields_json) : null
+            } : {}),
+            itemClosedSince: row.item_closed_since != null ? new Date(row.item_closed_since).toISOString() : null,
+            consecutiveDocErrors: row.consecutive_doc_errors ?? 0,
+            consecutiveDeliveryErrors: row.consecutive_delivery_errors ?? 0,
+            lastErrorKind: row.last_error_kind ?? null
+          }
+          print(JSON.stringify(detail, null, 2))
+        } else {
+          print(describeSubscription(row, now))
+        }
+      } finally {
+        state?.close()
+      }
+      return
+    }
+
+    if (command === 'gc') {
+      const settings = {
+        ...config.subscriptionGc,
+        ...(args.purgeDays != null ? { purgeAfterDays: args.purgeDays } : {}),
+        ...(args.silentDays != null ? { silentWarnDays: args.silentDays } : {})
+      }
+      const state = openState(stateDirectory, !args.dryRun, false)
+      let orca = null
+      try { orca = orcaClient(config, signal) } catch { orca = null }
+      try {
+        const now = Date.now()
+        const report = state
+          ? await runSubscriptionGc({ state, orca, settings, now, dryRun: Boolean(args.dryRun), actor })
+          : {
+              dryRun: Boolean(args.dryRun),
+              at: new Date(now).toISOString(),
+              expired: [],
+              itemClosedMarked: [],
+              itemReopenedCleared: [],
+              retiredItemClosed: [],
+              retiredTargetGone: [],
+              purged: [],
+              inboxPurgedCount: 0,
+              auditPurgedCount: 0,
+              expiring48h: [],
+              silent30d: []
+            }
+        if (args.json) {
+          print(JSON.stringify(report, null, 2))
+        } else {
+          const prefix = report.dryRun ? '[演练] ' : ''
+          print(`${prefix}订阅巡检完成：到期 ${report.expired.length}，事项完结退订 ${report.retiredItemClosed.length}，` +
+            `目标失效熔断 ${report.retiredTargetGone.length}，归档清理 ${report.purged.length}，` +
+            `48h 内临期 ${report.expiring48h.length}，${settings.silentWarnDays} 天无活动 ${report.silent30d.length}。`)
+        }
+      } finally {
+        state?.close()
+      }
+      return
+    }
+
+    if (command === 'sub') {
+      const looksDoc = Boolean(args.isDocFlag || isDocInput(args.target, args.docType))
+      const botUuid = extractBotUuid(args.bot)
+      const bot = looksDoc && args.deliveryOn && botUuid
+        ? { id: botUuid, name: null }
+        : await orcaClient(config, signal).identify(args.bot)
+      const state = openState(stateDirectory, true, false)
+      try {
+        const store = state.subscriptions
+        if (!looksDoc && !store.registered(bot.id)) throw new InputError('请先运行 wake 登记固定会话自动化。')
+        let lark = null
+        if (!looksDoc) lark = larkClient(config, signal)
+        else { try { lark = larkClient(config, signal) } catch { lark = null } }
+        const target = await resolveSubscription(args.target, lark, Date.now(), {
+          docType: args.docType,
+          docTitle: args.docTitle,
+          sheetId: args.sheetId
+        })
+        if (target.kind !== 'doc') {
+          if (!store.registered(bot.id)) throw new InputError('请先运行 wake 登记固定会话自动化。')
+          if (args.docFilter || args.docType || args.docTitle || args.sheetId || args.noBaseline || args.includeFields) {
+            throw new InputError('文档过滤参数仅适用于云文档订阅。')
+          }
+          if (args.deliveryOn || args.deliveryChat || args.extraNote || args.notifyType) {
+            throw new InputError('--on、--chat、--notify-type、--extra-note 仅适用于直达投递（云文档）订阅。')
+          }
+        }
+        const now = Date.now()
+        const expiresAt = args.untilMode === 'default'
+          ? defaultExpiresAt(now, config.subscriptionGc.defaultTtlDays)
+          : args.untilMode === 'none'
+            ? null
+            : args.expiresAt
+        if (expiresAt !== null && !(expiresAt > now)) throw new InputError('订阅到期时间必须晚于当前时间。')
+        const docFilter = target.kind === 'doc'
+          ? { ...(args.docFilter ?? {}), ...(args.noBaseline ? { noBaseline: true } : {}) }
+          : null
+        const types = resolveSubscriptionTypes(target.kind, args.types, docFilter ?? {})
+        const doc = target.kind === 'doc'
+          ? { ...target.doc, filter: docFilter ?? {}, includeFields: args.includeFields ?? null }
+          : null
+        const id = store.add(bot.id, {
+          ...target,
+          botName: bot.name,
+          types,
+          expiresAt,
+          note: args.note,
+          deliveryMode: target.kind === 'doc' ? 'direct_handoff' : 'inbox_wake',
+          deliveryOn: args.deliveryOn ?? null,
+          deliveryChat: target.kind === 'doc'
+            ? (args.deliveryChat !== undefined ? args.deliveryChat : (args.deliveryItem != null ? null : 'home'))
+            : null,
+          deliveryItem: args.deliveryItem ?? null,
+          notifyType: args.notifyType ?? 'handoff',
+          extraNote: args.extraNote ?? null,
+          doc
+        }, now, { actor })
+        if (args.json) {
+          const row = store.findByIdOrLegacy(id)
+          print(JSON.stringify(formatSchemaV1Item(row, now, { silentWarnDays: config.subscriptionGc.silentWarnDays }), null, 2))
+        } else {
+          print(`已订阅 #${id}。`)
+        }
+      } finally {
+        state?.close()
+      }
+      return
+    }
+
+    if (command === 'sub-update' || command === 'sub-pause' || command === 'sub-resume' || command === 'unsub') {
+      const botId = extractBotUuid(args.bot) ?? (await orcaClient(config, signal).identify(args.bot)).id
+      const state = openState(stateDirectory, true, false)
+      try {
+        const store = state.subscriptions
+        const now = Date.now()
+        if (command === 'sub-update') {
+          const current = store.findByIdOrLegacy(args.target, botId)
+          if (!current) throw new InputError('未找到该 bot 的对应订阅。')
+          if (current.kind !== 'doc' && (args.docTitle !== undefined || args.sheetId !== undefined ||
+              args.includeFields !== undefined || args.docFilter !== undefined)) {
+            throw new InputError('文档过滤参数仅适用于云文档订阅。')
+          }
+          const types = args.types !== undefined ? resolveSubscriptionTypes(current.kind, args.types) : undefined
+          const hasExpiresAt = args.untilMode !== 'keep'
+          const updated = store.update(botId, args.target, {
+            hasExpiresAt,
+            expiresAt: hasExpiresAt ? args.expiresAt : undefined,
+            touch: args.touch,
+            note: args.note,
+            types,
+            deliveryItem: args.deliveryItem,
+            clearItem: args.clearItem,
+            deliveryChat: args.deliveryChat,
+            deliveryOn: args.deliveryOn,
+            clearOn: args.clearOn,
+            notifyType: args.notifyType,
+            extraNote: args.extraNote,
+            docTitle: args.docTitle,
+            sheetId: args.sheetId,
+            filterPatch: args.docFilter,
+            includeFields: args.includeFields
+          }, now, { actor })
+          if (args.json) {
+            print(JSON.stringify(formatSchemaV1Item(updated, now, { silentWarnDays: config.subscriptionGc.silentWarnDays }), null, 2))
+          } else {
+            print(`已更新订阅 #${updated.id}。`)
+          }
+        } else if (command === 'sub-pause') {
+          const { changed, subscription } = store.pause(botId, args.target, now, { actor })
+          if (args.json) {
+            print(JSON.stringify(formatSchemaV1Item(subscription, now, { silentWarnDays: config.subscriptionGc.silentWarnDays }), null, 2))
+          } else {
+            print(changed ? `已暂停订阅 #${subscription.id}。` : `订阅 #${subscription.id} 已处于暂停状态。`)
+          }
+        } else if (command === 'sub-resume') {
+          const hasExpiresAt = args.untilMode !== 'keep'
+          const { subscription } = store.resume(botId, args.target, {
+            hasExpiresAt,
+            expiresAt: hasExpiresAt ? args.expiresAt : undefined,
+            note: args.note,
+            clearItem: args.clearItem
+          }, now, { actor })
+          if (args.json) {
+            print(JSON.stringify(formatSchemaV1Item(subscription, now, { silentWarnDays: config.subscriptionGc.silentWarnDays }), null, 2))
+          } else {
+            print(`已恢复订阅 #${subscription.id}。`)
+          }
+        } else {
+          if (!store.remove(botId, args.target, now, { actor })) throw new InputError('未找到该 bot 的有效订阅。')
+          if (args.json) print(JSON.stringify({ ok: true, target: args.target }))
+          else print('已退订。')
+        }
+      } finally {
+        state?.close()
+      }
+      return
+    }
+
     const orca = orcaClient(config, signal)
     const bot = await orca.identify(args.bot)
-    const state = openState(stateDirectory, command !== 'subs', false)
+    const state = openState(stateDirectory, true, false)
     try {
-      const store = state?.subscriptions
+      const store = state.subscriptions
       if (command === 'wake') {
         const sessionId = await inboxWaker(orca).check({ bot, automationId: args.target })
         store.register(bot.id, bot.name, args.target, sessionId, Date.now())
         print('固定会话自动化已登记。')
-      } else if (command === 'sub') {
-        if (!store.registered(bot.id)) throw new InputError('请先运行 wake 登记固定会话自动化。')
-        const lark = larkClient(config, signal)
-        const target = await resolveSubscription(args.target, lark, Date.now())
-        const now = Date.now()
-        if (args.expiresAt <= now) throw new InputError('订阅到期时间必须晚于当前时间。')
-        const id = store.add(bot.id, { ...args, ...target }, now)
-        print(`已订阅 #${id}。`)
-      } else if (command === 'unsub') {
-        if (!store.remove(bot.id, Number(args.target), Date.now())) throw new InputError('未找到该 bot 的有效订阅。')
-        print('已退订。')
-      } else if (command === 'subs') {
-        const rows = store?.list(Date.now(), bot.id) ?? []
-        print(rows.map(describeSubscription).join('\n') || '暂无订阅。')
       } else {
         print(JSON.stringify(store.take(bot.id, Date.now()), null, 2))
       }

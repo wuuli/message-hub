@@ -14,7 +14,7 @@ function cliFixture(context, larkBody = '({ auth: async () => ({ canRefresh: fal
   const directory = mkdtempSync(join(tmpdir(), 'feishu-webhook-test-'))
   context.after(() => rmSync(directory, { recursive: true, force: true }))
   for (const file of ['cli.mjs', 'bridge.mjs', 'config.mjs', 'doctor.mjs', 'log.mjs', 'orca-history.mjs', 'orca-delivery.mjs',
-    'routes.mjs', 'setup.mjs', 'state.mjs', 'watch.mjs', 'subscriptions.mjs', 'subscription-orca.mjs', 'subscription-cli.mjs',
+    'routes.mjs', 'setup.mjs', 'state.mjs', 'watch.mjs', 'subscriptions.mjs', 'subscription-gc.mjs', 'subscription-orca.mjs', 'subscription-cli.mjs',
     'message.mjs', 'conversation-updates.mjs', 'lark.mjs', 'package.json', 'launcher.mjs', 'runtime.mjs', 'installation.mjs', 'updates.mjs', 'operations.mjs',
     'daemon.mjs', 'mcp.mjs', 'server.mjs', 'status-reactions.mjs', 'channels.mjs', 'send-cli.mjs', 'send-store.mjs', 'send.mjs']) {
     copyFileSync(new URL(file, import.meta.url), join(directory, file))

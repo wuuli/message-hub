@@ -15,6 +15,7 @@ import { EVENT_TYPES, isAutomationId, isRouteName } from './routes.mjs'
 import { addChat, parseChat, removeChat, setAutomation, setWebhook } from './setup.mjs'
 import { parseSubscriptionArgs, subscriptionUsage } from './subscription-cli.mjs'
 import { createSubscriptionOrca, wakeSubscriptions } from './subscription-orca.mjs'
+import { runSubscriptionGc } from './subscription-gc.mjs'
 import { markUsage, parseMarkArgs } from './status-reactions.mjs'
 import { createPollWake, loadChannels, runChannel } from './channels.mjs'
 import { parseSendArgs, sendUsage } from './send-cli.mjs'
@@ -43,7 +44,10 @@ const usage = `用法：
   node cli.mjs add-chat <群编号或定位链接> [--route 名称]
   node cli.mjs remove-chat <群编号或定位链接>
   node cli.mjs find-chat --query <关键词> | read <消息编号...> | context <群或话题编号> | ack-update${markUsage}${subscriptionUsage}${sendUsage}`
-export const operationNames = ['wake', 'sub', 'unsub', 'subs', 'inbox', 'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile']
+export const operationNames = [
+  'wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox',
+  'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile'
+]
 
 export function readArgs(args) {
   if (args[0] === 'backfill') {
@@ -466,11 +470,44 @@ async function main(argv, signal) {
         await sleep(1000, undefined, { signal: runSignal })
       }
     }
+    async function gcLoop() {
+      const intervalMs = config.subscriptionGc.intervalHours * 3_600_000
+      while (!runSignal.aborted) {
+        const now = Date.now()
+        const lastIso = state.get('lastSubscriptionGcAt')
+        const lastMs = typeof lastIso === 'string' && Number.isFinite(Date.parse(lastIso)) ? Date.parse(lastIso) : 0
+        const remaining = lastMs + intervalMs - now
+        if (remaining > 0) {
+          await sleep(Math.min(remaining, 60_000), undefined, { signal: runSignal })
+          continue
+        }
+        await gate.deliver(async () => {
+          try {
+            await runSubscriptionGc({
+              state,
+              orca: subscriptionOrca,
+              settings: config.subscriptionGc,
+              now: Date.now(),
+              dryRun: false,
+              actor: 'daemon',
+              log
+            })
+          } catch (error) {
+            runSignal.throwIfAborted()
+            logUnexpected(error, 0)
+          }
+        })
+        await sleep(60_000, undefined, { signal: runSignal })
+      }
+    }
+    // Phase 2 mount point: docPoll() loop will be appended here when config.docPoll.enabled is true.
     const loops = [poll(), ...active.map((entry) => runChannel(entry, {
       root, signal: runSignal, state, lark, log, hint: wakePoll.hint, notify, watchChats: config.watchChats,
       observeMentions(listener) { observeMention = listener }
     })), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
-      ...(checker.listen ? [checker.listen()] : writable ? [wake()] : [])]
+      ...(checker.listen ? [checker.listen()] : writable
+        ? [wake(), ...(config.subscriptionGc.enabled ? [gcLoop()] : [])]
+        : [])]
     try {
       await Promise.all(loops)
       if (switched) return 'reload'

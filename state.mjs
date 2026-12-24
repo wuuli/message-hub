@@ -3,7 +3,7 @@ import { conversationId } from './conversation-updates.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { createSubscriptionStore, matchingSubscription, subscriptionSchema } from './subscriptions.mjs'
+import { createSubscriptionStore, matchingSubscription, migrateSubscriptionSchema, subscriptionSchema } from './subscriptions.mjs'
 import { createSendStore, sendSchema } from './send-store.mjs'
 
 export const HOUR_MS = 3_600_000
@@ -154,6 +154,7 @@ function prepareSchema(db) {
       ALTER TABLE messages ADD COLUMN verification_id INTEGER;
       CREATE INDEX messages_verification ON messages (verification_id);
     `)
+    migrateSubscriptionSchema(db)
   })
 }
 
@@ -195,6 +196,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
     if (writable) {
       db.exec('PRAGMA synchronous = FULL')
       prepareSchema(db)
+      db.exec('PRAGMA foreign_keys = ON')
     }
   } catch (error) {
     db?.close()
@@ -205,7 +207,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
   const columns = db.prepare('PRAGMA table_info(messages)').all().map(({ name }) => name)
   const legacy = !writable && !columns.includes('route')
   const subscriptions = createSubscriptionStore(db, transaction, Boolean(db.prepare(
-    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()))
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'subscriptions'").get()), { directory, writable })
   const supportsVerification = columns.includes('verification_id')
   const verificationColumns = supportsVerification ?
     db.prepare('PRAGMA table_info(verification_batches)').all().map(({ name }) => name) : []
@@ -408,7 +410,7 @@ export function openState(directory, writable = false, acquireLock = writable) {
             const type = subscription.kind === 'thread' && event.type === 'chat_update' ? 'thread_update' : event.type
             subscriptions.enqueue(subscription.bot_id, {
               ...event, type, sender_open_id: message.sender.id
-            }, at + 1000)
+            }, at + 1000, subscription.id, at)
             continue
           }
           const routes = matchRoutes(input.key ? message : event)
