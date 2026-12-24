@@ -7,17 +7,84 @@ import { executeOperation } from './operations.mjs'
 import { readArgs } from './runtime.mjs'
 
 const string = { type: 'string', minLength: 1, maxLength: 512 }
+const optionalEmptyString = { type: 'string', minLength: 0, maxLength: 512 }
+const bool = { type: 'boolean' }
+const posInt = { type: 'integer', minimum: 1 }
+const nonNegInt = { type: 'integer', minimum: 0 }
+const subTarget = { oneOf: [posInt, { type: 'string', minLength: 1, maxLength: 64 }] }
 const bot = { ...string, description: '本机 Orca bot 名称或 ID，默认使用当前会话。' }
+const docFilterProps = {
+  exclude_ai: { ...bool, description: '排除 AI 标记回复（新建文档订阅默认 true，传 false 关闭）。' },
+  only_users: optionalEmptyString,
+  exclude_users: optionalEmptyString,
+  exclude_prefixes: optionalEmptyString,
+  exclude_suffixes: optionalEmptyString,
+  only_comments: optionalEmptyString,
+  also_users: optionalEmptyString,
+  watch_edits: bool,
+  include_thread: bool,
+  notify_solved: bool,
+  include_comment_range: bool,
+  quiet_minutes: nonNegInt,
+  watch_body_edits: bool,
+  ignore_editors: optionalEmptyString,
+  watch_body_revisions: bool,
+  body_quiet_minutes: nonNegInt,
+  watch_shares: bool,
+  watch_reactions: bool,
+  watch_cells: bool,
+  watch_cells_range: string
+}
+const notifyTypeSchema = { ...string, enum: ['handoff', 'question', 'status'] }
+const docTypeSchema = { ...string, enum: ['docx', 'doc', 'sheet', 'bitable', 'slides', 'wiki'] }
+const statusFilterSchema = {
+  ...string,
+  enum: ['active', 'paused', 'retired', 'all', 'expired', 'retired_item_closed', 'retired_target_gone', 'retired_doc_inaccessible']
+}
 const definitions = [
   ['wake', '登记 bot 的固定会话自动化。', { target: string, bot }, ['target']],
-  ['sub', '订阅群或话题，到期时间须带时区。', { target: string, until: string, types: string, note: string, bot }, ['target', 'until']],
-  ['subs', '列出 bot 的有效订阅。', { bot }],
-  ['unsub', '取消指定编号的订阅。', { target: { type: 'integer', minimum: 1 }, bot }, ['target']],
+  ['sub', '订阅群、话题或飞书云文档，默认有效期 14 天。', {
+    target: string, doc: string, until: string, types: string, note: string, bot,
+    item: posInt, chat: string, on: string, notify_type: notifyTypeSchema, extra_note: string,
+    doc_type: docTypeSchema, doc_title: string, sheet_id: string, no_baseline: bool,
+    include_fields: optionalEmptyString, ...docFilterProps, json: bool
+  }],
+  ['subs', '只读列出或筛选订阅，支持 Check 6 Schema v1 JSON 输出。', {
+    bot, all_bots: bool, kind: { ...string, enum: ['chat', 'thread', 'doc'] },
+    status: statusFilterSchema, doc: string, item: posInt, json: bool
+  }],
+  ['sub-show', '只读查看单条订阅详情（支持数字 ID 或 SUB-...）。', {
+    target: subTarget, bot, all_bots: bool, json: bool
+  }, ['target']],
+  ['sub-update', '更新已有订阅的有效期、备注、关联事项或文档过滤规则。', {
+    target: subTarget, bot, until: string, touch: bool, note: optionalEmptyString, types: string,
+    item: posInt, clear_item: bool, chat: string, on: string, clear_on: bool,
+    notify_type: notifyTypeSchema, extra_note: optionalEmptyString,
+    doc_title: string, sheet_id: string, include_fields: optionalEmptyString,
+    ...docFilterProps, json: bool
+  }, ['target']],
+  ['sub-pause', '暂停指定订阅。', { target: subTarget, bot, json: bool }, ['target']],
+  ['sub-resume', '恢复暂停、到期或已退订的订阅。', {
+    target: subTarget, bot, until: string, note: string, clear_item: bool, json: bool
+  }, ['target']],
+  ['unsub', '取消指定编号（数字 ID 或 SUB-...）的订阅。', { target: subTarget, bot, json: bool }, ['target']],
+  ['gc', '执行四层废弃订阅巡检与清理（默认 dry_run: true 演练模式）。', {
+    dry_run: bool, purge_days: posInt, silent_days: posInt, json: bool
+  }],
+  ['doc-poll', '手动触发飞书云文档评论与变更轮询（支持 --dry-run 演练与单条指定）。', {
+    id: subTarget, dry_run: bool, json: bool
+  }],
+  ['import-doc-subs', '从旧版文档评论订阅目录无损导入至 Message Hub（默认 dry_run: true 演练模式）。', {
+    from: string, include_inactive: bool, sync_cursors: bool, dry_run: bool, json: bool
+  }, ['from']],
+  ['export-doc-subs', '将 Message Hub 文档订阅导出为旧版 JSON 目录以便应急回滚（默认 dry_run: true 演练模式）。', {
+    to: string, include_inactive: bool, dry_run: bool, json: bool
+  }, ['to']],
   ['inbox', '领取并确认该 bot 的待取件。', { bot }],
   ['read', '按消息编号读取正文。', { ids: { type: 'array', items: string, minItems: 1, maxItems: 50 } }, ['ids']],
   ['context', '读取群或话题最近十条消息。', { target: string }, ['target']],
   ['find-chat', '按关键词搜索可读群。', { query: string }, ['query']],
-  ['doctor', '检查本机安装、授权、投递、更新和轮询。', {}],
+  ['doctor', '检查本机安装、授权、投递、更新、订阅健康和轮询。', {}],
   ['status', '读取后台任务、游标和路由状态。可同时指定 target（完整消息编号）和 route 查询单条结案记录。', { target: string, route: string }],
   ['reconcile', '对一条失败消息登记证据或人工结案。verified（证据）和 closed（原因）只能提供一项。', { target: string, route: string, verified: string, closed: string }, ['target', 'route']],
   ['ack-update', '确认并清除回退告警。', {}]
@@ -50,12 +117,28 @@ export function availableTools(root) {
 }
 
 function valid(value, schema) {
+  if (schema.oneOf) return schema.oneOf.some((branch) => valid(value, branch))
+  if (schema.enum && !schema.enum.includes(value)) return false
   if (schema.type === 'boolean') return typeof value === 'boolean'
-  if (schema.type === 'string') return typeof value === 'string' && value.length >= 1 && value.length <= schema.maxLength
+  if (schema.type === 'string') {
+    const min = schema.minLength ?? 1
+    return typeof value === 'string' && value.length >= min && value.length <= schema.maxLength
+  }
   if (schema.type === 'integer') return Number.isSafeInteger(value) && value >= schema.minimum
   return Array.isArray(value) && value.length >= schema.minItems && value.length <= schema.maxItems &&
     value.every((item) => valid(item, schema.items))
 }
+
+const triStateBoolKeys = [
+  'exclude_ai', 'watch_edits', 'include_thread', 'notify_solved', 'include_comment_range',
+  'watch_body_edits', 'watch_body_revisions', 'watch_shares', 'watch_reactions', 'watch_cells'
+]
+const subValueKeys = [
+  'doc', 'item', 'chat', 'on', 'notify_type', 'extra_note', 'doc_type', 'doc_title', 'sheet_id',
+  'include_fields', 'only_users', 'exclude_users', 'exclude_prefixes', 'exclude_suffixes',
+  'only_comments', 'also_users', 'quiet_minutes', 'ignore_editors', 'body_quiet_minutes',
+  'watch_cells_range', 'kind', 'status', 'purge_days', 'silent_days', 'id', 'from', 'to'
+]
 
 export function toolArgs(name, args, enabled = tools) {
   const tool = enabled.find((item) => item.name === name)
@@ -74,10 +157,40 @@ export function toolArgs(name, args, enabled = tools) {
     if (args.in_thread) argv.push('--in-thread')
     for (const bot of args.mention_bot ?? []) argv.push('--mention-bot', bot)
     for (const user of args.mention_user ?? []) argv.push('--mention-user', user)
+    return readArgs(argv)
   }
   if (args.target !== undefined) argv.push(String(args.target))
   if (args.ids) argv.push(...args.ids)
-  for (const key of ['query', 'until', 'types', 'note', 'bot', 'route', 'verified', 'closed']) if (args[key] !== undefined) argv.push(`--${key}`, args[key])
+  for (const key of ['query', 'until', 'types', 'note', 'bot', 'route', 'verified', 'closed']) {
+    if (args[key] !== undefined) argv.push(`--${key}`, String(args[key]))
+  }
+  for (const key of subValueKeys) {
+    if (args[key] !== undefined) argv.push(`--${key.replaceAll('_', '-')}`, String(args[key]))
+  }
+  for (const key of triStateBoolKeys) {
+    if (args[key] === true) argv.push(`--${key.replaceAll('_', '-')}`)
+    else if (args[key] === false) argv.push(`--no-${key.replaceAll('_', '-')}`)
+  }
+  if (args.all_bots) argv.push('--all-bots')
+  if (args.no_baseline) argv.push('--no-baseline')
+  if (args.touch) argv.push('--touch')
+  if (args.clear_item) argv.push('--clear-item')
+  if (args.clear_on) argv.push('--clear-on')
+  if (args.include_inactive === true) argv.push('--include-inactive')
+  else if (name === 'export-doc-subs' && args.include_inactive === false) argv.push('--active-only')
+  if (args.sync_cursors) argv.push('--sync-cursors')
+  if (name === 'gc') {
+    argv.push(args.dry_run === false ? '--apply' : '--dry-run')
+    if (args.json !== false) argv.push('--json')
+  } else if (name === 'import-doc-subs' || name === 'export-doc-subs') {
+    if (args.dry_run !== false) argv.push('--dry-run')
+    if (args.json !== false) argv.push('--json')
+  } else if (name === 'doc-poll') {
+    if (args.dry_run) argv.push('--dry-run')
+    if (args.json !== false) argv.push('--json')
+  } else if (args.json) {
+    argv.push('--json')
+  }
   if (name === 'doctor') argv.push('--json')
   return readArgs(argv)
 }

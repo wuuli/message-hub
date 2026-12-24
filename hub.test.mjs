@@ -36,10 +36,21 @@ function fixture(root) {
 test('MCP tools share command parsing, subscription storage and result formatting', async (t) => {
   const root = temp(t)
   const options = fixture(root)
+  const importDir = join(root, 'empty-doc-subs')
+  const exportDir = join(root, 'exported-doc-subs')
+  mkdirSync(importDir, { recursive: true })
   const cases = [
     ['wake', { target: botId }, /已登记/],
     ['sub', { target: 'oc_fixture', until: new Date(Date.now() + 60_000).toISOString() }, /已订阅 #1/],
     ['subs', {}, /#1 fixture/],
+    ['sub-show', { target: 1 }, /#1 fixture/],
+    ['sub-update', { target: 1, touch: true, note: 'updated' }, /已更新订阅 #1/],
+    ['sub-pause', { target: 1 }, /已暂停订阅 #1/],
+    ['sub-resume', { target: 1 }, /已恢复订阅 #1/],
+    ['gc', { dry_run: true }, /"dryRun": true/],
+    ['doc-poll', { dry_run: true }, /"polledCount": 0/],
+    ['import-doc-subs', { from: importDir, dry_run: true }, /"dryRun": true/],
+    ['export-doc-subs', { to: exportDir, dry_run: true }, /"exported": 0/],
     ['inbox', {}, /\[\]/],
     ['unsub', { target: 1 }, /已退订/],
     ['read', { ids: ['om_fixture'] }, /om_fixture/],

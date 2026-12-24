@@ -84,6 +84,54 @@ export function createSubscriptionOrca({ entry, signal, invoke = execute }) {
         return { problem: failureKind(run.error ?? run.message ?? run) }
       }
       return {}
+    },
+    async showItem(itemNumber) {
+      try {
+        const { stdout } = await invoke(entry, ['bot', 'item', 'show', String(itemNumber), ...baseArgs], {
+          env: backgroundEnv, signal, timeout: 25_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024
+        })
+        const reply = readReply(stdout)
+        if (!reply || typeof reply !== 'object') return { ok: false, permanentMissing: false, reason: 'invalid_json' }
+        if (reply.ok === false) {
+          const code = String(reply.error?.code ?? '').toLowerCase()
+          const message = String(reply.error?.message ?? '')
+          const missing = /not_?found|item_missing|does not exist|不存在/i.test(`${code} ${message}`)
+          return { ok: false, permanentMissing: missing, code: reply.error?.code ?? 'orca_error' }
+        }
+        const item = reply.result?.item ?? reply.result
+        if (!item || typeof item.status !== 'string') {
+          return { ok: false, permanentMissing: false, reason: 'invalid_item' }
+        }
+        const rawClosed = item.closedAt ?? item.closed_at ?? null
+        const closedAt = typeof rawClosed === 'number' && Number.isFinite(rawClosed)
+          ? rawClosed
+          : typeof rawClosed === 'string' && Number.isFinite(Date.parse(rawClosed))
+            ? Date.parse(rawClosed)
+            : null
+        return { ok: true, status: item.status.toLowerCase(), closedAt }
+      } catch (error) {
+        signal.throwIfAborted()
+        const reply = readReply(error?.stdout)
+        if (reply && reply.ok === false) {
+          const code = String(reply.error?.code ?? '').toLowerCase()
+          const message = String(reply.error?.message ?? '')
+          const missing = /not_?found|item_missing|does not exist|不存在/i.test(`${code} ${message}`)
+          return { ok: false, permanentMissing: missing, code: reply.error?.code ?? 'orca_error' }
+        }
+        return { ok: false, permanentMissing: false, reason: 'unavailable' }
+      }
+    },
+    async listBots() {
+      const { ok, result } = await call(['bot', 'list'])
+      if (!ok || !Array.isArray(result?.bots) || result.bots.length === 0) {
+        return { ok: false, bots: [] }
+      }
+      return { ok: true, bots: result.bots }
+    },
+    async listBotChats(botId) {
+      const { ok, result } = await call(['bot', 'chats', '--bot', botId, '--all'])
+      if (!ok || !Array.isArray(result?.chats)) return { ok: false, chats: [] }
+      return { ok: true, chats: result.chats }
     }
   }
 }

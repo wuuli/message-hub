@@ -9,6 +9,23 @@ import { isAbsolute } from 'node:path'
 export class InputError extends Error {}
 export const DEFAULT_BATCH = { quietMs: 75_000, maxWaitMs: 90_000, maxMessages: 10 }
 export const DEFAULT_POST_TIMEOUT_MS = 20_000
+export const DEFAULT_DOC_POLL = {
+  enabled: false,
+  intervalSeconds: 300,
+  maxConcurrency: 1,
+  perSubTimeoutSeconds: 30
+}
+export const DEFAULT_SUBSCRIPTION_GC = {
+  enabled: true,
+  intervalHours: 6,
+  defaultTtlDays: 14,
+  itemClosedGraceDays: 3,
+  docErrorThreshold: 5,
+  deliveryErrorThreshold: 5,
+  purgeAfterDays: 30,
+  silentWarnDays: 30,
+  auditRetentionDays: 90
+}
 // Feishu's "On it" reaction: the bot has the message and is working on it.
 export const DEFAULT_ACK_REACTION = 'OnIt'
 // The reaction `mark done` leaves once the bot has finished with a message.
@@ -55,7 +72,45 @@ function configurePlugins(plugins = []) {
 
 const defaultLimits = { perMinute: 2, perHour: 20, perChatPerHour: 10, maxChars: 2000 }
 const positive = (value) => Number.isSafeInteger(value) && value > 0
+const nonNegative = (value) => Number.isSafeInteger(value) && value >= 0
+const inRange = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
 const record = (value) => value && typeof value === 'object' && !Array.isArray(value)
+
+function configureDocPoll(input = {}) {
+  const keys = Object.keys(DEFAULT_DOC_POLL)
+  if (!record(input) || Object.keys(input).some((key) => !keys.includes(key))) {
+    throw new InputError('docPoll 配置无效。')
+  }
+  const merged = { ...DEFAULT_DOC_POLL, ...input }
+  if (typeof merged.enabled !== 'boolean' ||
+      !inRange(merged.intervalSeconds, 10, 86_400) ||
+      !inRange(merged.maxConcurrency, 1, 10) ||
+      !inRange(merged.perSubTimeoutSeconds, 5, 300)) {
+    throw new InputError('docPoll 需要有效的 enabled、intervalSeconds、maxConcurrency 和 perSubTimeoutSeconds。')
+  }
+  return merged
+}
+
+function configureSubscriptionGc(input = {}) {
+  const keys = Object.keys(DEFAULT_SUBSCRIPTION_GC)
+  if (!record(input) || Object.keys(input).some((key) => !keys.includes(key))) {
+    throw new InputError('subscriptionGc 配置无效。')
+  }
+  const merged = { ...DEFAULT_SUBSCRIPTION_GC, ...input }
+  if (typeof merged.enabled !== 'boolean' ||
+      !inRange(merged.intervalHours, 1, 168) ||
+      !inRange(merged.defaultTtlDays, 1, 365) ||
+      !inRange(merged.itemClosedGraceDays, 0, 365) ||
+      !inRange(merged.docErrorThreshold, 1, 100) ||
+      !inRange(merged.deliveryErrorThreshold, 1, 100) ||
+      !inRange(merged.purgeAfterDays, 1, 365) ||
+      !inRange(merged.silentWarnDays, 1, 365) ||
+      !inRange(merged.auditRetentionDays, 1, 3650) ||
+      !nonNegative(merged.itemClosedGraceDays)) {
+    throw new InputError('subscriptionGc 配置参数超出有效范围。')
+  }
+  return merged
+}
 
 function configureSend(input = {}) {
   const keys = ['enabled', 'trigger', 'transport', 'bots', 'limits', 'keepTextDays', 'notifyRoute']
@@ -196,6 +251,8 @@ export function configure(config, override = process.env.ORCA_WEBHOOK_URL) {
   return {
     plugins,
     send: configureSend(config.send),
+    docPoll: configureDocPoll(config.docPoll),
+    subscriptionGc: configureSubscriptionGc(config.subscriptionGc),
     ...(botSource && { botSource }),
     update: { enabled: update.enabled ?? false, channel, registry },
     routes: configureRoutes(config, override),

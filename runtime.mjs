@@ -10,11 +10,14 @@ import { createCommentReader } from './sources/lark-bot/comment-details.mjs'
 import { appendLog, appendUnexpectedError, logLine } from './log.mjs'
 import { createOrcaHistory, deliveryEvidence, findOrcaEntry } from './orca-history.mjs'
 import { orcaSendWaker } from './wakers/orca-send/index.mjs'
+import { createDirectWaker } from './wakers/orca-direct/index.mjs'
 import { webhookWaker } from './wakers/webhook/index.mjs'
 import { EVENT_TYPES, isAutomationId, isRouteName } from './routes.mjs'
 import { addChat, parseChat, removeChat, setAutomation, setWebhook } from './setup.mjs'
 import { parseSubscriptionArgs, subscriptionUsage } from './subscription-cli.mjs'
 import { createSubscriptionOrca, wakeSubscriptions } from './subscription-orca.mjs'
+import { runSubscriptionGc } from './subscription-gc.mjs'
+import { runDocPollCycle } from './doc-poll.mjs'
 import { markUsage, parseMarkArgs } from './status-reactions.mjs'
 import { createPollWake, loadChannels, runChannel } from './channels.mjs'
 import { parseSendArgs, sendUsage } from './send-cli.mjs'
@@ -43,7 +46,11 @@ const usage = `用法：
   node cli.mjs add-chat <群编号或定位链接> [--route 名称]
   node cli.mjs remove-chat <群编号或定位链接>
   node cli.mjs find-chat --query <关键词> | read <消息编号...> | context <群或话题编号> | ack-update${markUsage}${subscriptionUsage}${sendUsage}`
-export const operationNames = ['wake', 'sub', 'unsub', 'subs', 'inbox', 'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile']
+export const operationNames = [
+  'wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox',
+  'doc-poll', 'import-doc-subs', 'export-doc-subs',
+  'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile'
+]
 
 export function readArgs(args) {
   if (args[0] === 'backfill') {
@@ -466,11 +473,77 @@ async function main(argv, signal) {
         await sleep(1000, undefined, { signal: runSignal })
       }
     }
+    async function gcLoop() {
+      const intervalMs = config.subscriptionGc.intervalHours * 3_600_000
+      while (!runSignal.aborted) {
+        const now = Date.now()
+        const lastIso = state.get('lastSubscriptionGcAt')
+        const lastMs = typeof lastIso === 'string' && Number.isFinite(Date.parse(lastIso)) ? Date.parse(lastIso) : 0
+        const remaining = lastMs + intervalMs - now
+        if (remaining > 0) {
+          await sleep(Math.min(remaining, 60_000), undefined, { signal: runSignal })
+          continue
+        }
+        await gate.deliver(async () => {
+          try {
+            await runSubscriptionGc({
+              state,
+              orca: subscriptionOrca,
+              settings: config.subscriptionGc,
+              now: Date.now(),
+              dryRun: false,
+              actor: 'daemon',
+              log
+            })
+          } catch (error) {
+            runSignal.throwIfAborted()
+            logUnexpected(error, 0)
+          }
+        })
+        await sleep(60_000, undefined, { signal: runSignal })
+      }
+    }
+    async function docPoll() {
+      const docIntervalMs = config.docPoll.intervalSeconds * 1000
+      const directWaker = createDirectWaker({ entry: findOrcaEntry(config.orcaEntry), signal: runSignal })
+      while (!runSignal.aborted) {
+        const started = Date.now()
+        let authExpired = false
+        await gate.deliver(async () => {
+          try {
+            const report = await runDocPollCycle({
+              state,
+              lark,
+              directWaker,
+              config,
+              signal: runSignal,
+              dryRun: false,
+              manual: false,
+              actor: 'daemon',
+              log,
+              onAuthExpired: (checked, detail) => checker.reportLoginExpired(checked, detail)
+            })
+            authExpired = Boolean(report.authFailure)
+          } catch (error) {
+            runSignal.throwIfAborted()
+            logUnexpected(error, 0)
+          }
+        })
+        const waitMs = authExpired ? expiredLoginInterval : Math.max(0, started + docIntervalMs - Date.now())
+        await sleep(waitMs, undefined, { signal: runSignal })
+      }
+    }
     const loops = [poll(), ...active.map((entry) => runChannel(entry, {
       root, signal: runSignal, state, lark, log, hint: wakePoll.hint, notify, watchChats: config.watchChats,
       observeMentions(listener) { observeMention = listener }
     })), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
-      ...(checker.listen ? [checker.listen()] : writable ? [wake()] : [])]
+      ...(checker.listen ? [checker.listen()] : writable
+        ? [
+            wake(),
+            ...(config.subscriptionGc.enabled ? [gcLoop()] : []),
+            ...(config.docPoll.enabled ? [docPoll()] : [])
+          ]
+        : [])]
     try {
       await Promise.all(loops)
       if (switched) return 'reload'
