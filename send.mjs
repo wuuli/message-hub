@@ -19,9 +19,39 @@ export function localActor() {
   return 'local-' + hash(JSON.stringify([user.homedir, user.username])).slice(0, 12)
 }
 
+function stripFencedCodeBlocks(text) {
+  const lines = text.split(/\r?\n/)
+  const out = []
+  let fence = null
+  let buf = []
+  for (const line of lines) {
+    if (!fence) {
+      const m = line.match(/^(`{3,}|~{3,})([^\r\n]*)$/)
+      if (m && !m[2].includes('@') && (m[1][0] !== '`' || !m[2].includes('`'))) {
+        fence = { ch: m[1][0], len: m[1].length }
+        buf = [line]
+      } else {
+        out.push(line)
+      }
+      continue
+    }
+    const close = line.match(/^(`{3,}|~{3,})[ \t]*$/)
+    if (close && close[1][0] === fence.ch && close[1].length >= fence.len) {
+      if (close[1].length === fence.len) out.push(' ')
+      else out.push(...buf, line)
+      fence = null
+      buf = []
+    } else {
+      buf.push(line)
+    }
+  }
+  if (fence) out.push(...buf)
+  return out.join('\n')
+}
+
 export function hasPlainTextMention(text) {
   const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
-  let cleaned = normalized.replace(/(^|\r?\n)([`~]{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n)?\2[ \t]*(?=\r?\n|$)/g, '$1 ')
+  let cleaned = stripFencedCodeBlocks(normalized)
   cleaned = cleaned.replace(/(``+)[^`\r\n]+?\1|`[^`\r\n]+`/g, ' ')
   cleaned = cleaned.replace(/(?<![\w@])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w@])/g, ' ')
   return cleaned.includes('@')

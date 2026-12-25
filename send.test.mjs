@@ -489,11 +489,31 @@ test('DM send (--to-user and P2P --chat), --format markdown, SQLite migration, a
   const dmOtherSent = await f.run(['send', 'confirm', dmOther.send_id])
   assert.equal(dmOtherSent.status, 'sent')
 
+  // N1 regression: if first DM backfill missed chat_id (left '') and second DM discovers chat_id,
+  // duplicate check and perChatPerHour STILL match the same recipient via target_user_id.
+  f.client.send = async (row) => {
+    f.sent.push(row)
+    return { status: 'sent', internalId: '101', messageId: null }
+  }
+  f.lark.findDirectChat = async (userId) => ({ user: { openId: userId, name: 'Dana' }, chatId: '', exists: false, hasHistory: false })
+  f.advance(60_000)
+  const dmFirstNoBackfill = await f.run(['send', '--to-user', 'ou_dana', '--text', 'first dm body', '--request-key', 'dm-dana-1'])
+  const dmFirstSent = await f.run(['send', 'confirm', dmFirstNoBackfill.send_id])
+  assert.equal(dmFirstSent.status, 'sent')
+  assert.equal(dmFirstSent.chat_id, '')
+
+  f.lark.findDirectChat = async (userId) => ({ user: { openId: userId, name: 'Dana' }, chatId: 'oc_dmdana', exists: true, hasHistory: true })
+  f.advance(5000)
+  const dmSecondDiscovered = await f.run(['send', '--to-user', 'ou_dana', '--text', 'first dm body', '--request-key', 'dm-dana-2'])
+  const dmSecondResult = await f.run(['send', 'confirm', dmSecondDiscovered.send_id])
+  assert.equal(dmSecondResult.status, 'failed')
+  assert.equal(dmSecondResult.reason, 'duplicate')
+
   // sends list exposes format and target_user_id/name
   const list = await f.run(['sends', '--limit', '5'])
   assert.equal(list[0].chat_type, 'p2p')
-  assert.equal(list[0].target_user_id, 'ou_charlie')
-  assert.equal(list[0].format, 'markdown')
+  assert.equal(list[0].target_user_id, 'ou_dana')
+  assert.equal(list[0].format, 'text')
 
   // Forward-compatible SQLite migration: drop new columns and reopen state -> defaults preserved
   const db = new DatabaseSync(join(f.root, '.bridge', 'state.sqlite'))
@@ -518,6 +538,14 @@ test('email addresses and inline/fenced code @ markers do not falsely trigger ow
   assert.equal(hasPlainTextMention('发给 alice@example.com 并请 @bob 复核'), true)
   assert.equal(hasPlainTextMention('未闭合 ```js\n@bob'), true)
   assert.equal(hasPlainTextMention('发给 @alice@example.com'), true)
+  // B1 adversarial cases: mixed fences, non-line-start closing fence, longer-fence smuggling, info-string @, and empty block
+  assert.equal(hasPlainTextMention('`~`\n@张三 请看下\n`~`'), true)
+  assert.equal(hasPlainTextMention('```\n@张三 请看下\nfoo```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n````\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\n@张三 请看下\n````'), true)
+  assert.equal(hasPlainTextMention('```@张三\n```'), true)
+  assert.equal(hasPlainTextMention('```\n```'), false)
+  assert.equal(hasPlainTextMention('```\n```\n@张三'), true)
 
   // Integration check: allowlisted bot sending email / code @ auto-sends without false pending_confirm
   const f = fixture(t)
@@ -533,6 +561,12 @@ test('email addresses and inline/fenced code @ markers do not falsely trigger ow
   // Real plain-text @ STILL requires owner confirmation
   const realMention = await f.run(message('real-at', '联系 alice@example.com 后 @member 确认'))
   assert.equal(realMention.status, 'pending_confirm')
+  // B1 regression: malformed mixed or non-line-start closing fences CANNOT bypass trigger='bots' confirmation
+  const mixedFence = await f.run(message('b1-mixed-fence', '`~`\n@张三 请看下\n`~`'))
+  assert.equal(mixedFence.status, 'pending_confirm')
+  const trailingClose = await f.run(message('b1-trailing-close', '```\n@张三 请看下\nfoo```'))
+  assert.equal(trailingClose.status, 'pending_confirm')
+  assert.equal(f.sent.length, 2)
   // Mass mention inside code block STILL rejected
   await assert.rejects(f.run(message('mass-in-code', '```\n@everyone\n```')), InputError)
 })

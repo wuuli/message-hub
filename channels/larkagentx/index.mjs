@@ -70,10 +70,8 @@ export async function start(context) {
   store.set('authExpired', null)
 
   let stream
-  let bridge
   try {
     stream = createReceiveStream(options, { signal, spawnProcess })
-    bridge = createBridge(options, { signal, spawnProcess })
   } catch {
     store.set('breaker', { reason: 'protocol', at: now() })
     log?.('protocol')
@@ -107,7 +105,7 @@ export async function start(context) {
       if (syncing || scoped.aborted) return
       syncing = (async () => {
         const chats = watchedChats?.(now()) ?? []
-        if (chats.length) await bindings.syncWatched(chats, log)
+        await bindings.syncWatched(chats, log)
         await bindings.verifyNext().catch((error) => {
           if (error?.kind === 'auth' || error?.kind === 'rate' || error?.kind === 'identity') throw error
           if (!scoped.aborted) log?.(error?.kind ?? 'mapping')

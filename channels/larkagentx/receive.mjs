@@ -83,9 +83,22 @@ export function createBindings({ store, lark, bridge, now = Date.now, createErro
 
   async function syncWatched(chatIds = [], log) {
     const time = now()
+    const active = new Set(chatIds.filter(isChatId))
+    store.update('bindings', (all) => {
+      if (!all) return all
+      let changed = false
+      const next = {}
+      for (const [chatId, row] of Object.entries(all)) {
+        if (!active.has(chatId) && !validBinding(row, time)) {
+          changed = true
+          continue
+        }
+        next[chatId] = row
+      }
+      return changed ? next : all
+    })
     const current = rows()
-    for (const chatId of chatIds) {
-      if (!isChatId(chatId)) continue
+    for (const chatId of active) {
       const row = current[chatId]
       if (validBinding(row, time)) continue
       if (!row?.id && Number.isFinite(row?.failedAt) && time - row.failedAt < BIND_FAIL_COOLDOWN_MS) continue

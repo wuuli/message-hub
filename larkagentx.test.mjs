@@ -464,6 +464,24 @@ test('larkagentx receive stream emits Wake-Hints, binds watched chats with 24h T
   assert.equal(await bindings.verifyNext(), true)
   assert.equal(validBinding(store.get('bindings').oc_watched, current), true)
 
+  // N2 regression: failed or expired bindings removed from watched chats are pruned by syncWatched
+  // so doctor health does not stay degraded forever.
+  store.update('bindings', (all) => ({
+    ...all,
+    oc_removed_fail: { failedAt: current },
+    oc_removed_expired: { id: '7099', ownerId: 'ou_owner', appId: 'cli_fixture', at: current - 86_400_001 }
+  }))
+  store.set('connection', { status: 'connected', at: current })
+  assert.equal(channelHealth(store, current, true).ok, false)
+  await bindings.syncWatched(['oc_watched', 'oc_sub'])
+  assert.equal(store.get('bindings').oc_removed_fail, undefined)
+  assert.equal(store.get('bindings').oc_removed_expired, undefined)
+  assert.equal(validBinding(store.get('bindings').oc_watched, current), true)
+  assert.equal(validBinding(store.get('bindings').oc_sub, current), true)
+  const recovered = channelHealth(store, current, true)
+  assert.equal(recovered.ok, true)
+  assert.match(recovered.next, /待重新绑定 0 个/)
+
   controller.abort()
   await runPromise
 })

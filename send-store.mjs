@@ -31,24 +31,23 @@ function decode(row) {
   }
 }
 
-const targetKeyOf = (row) => (row.chat_id ? row.chat_id : (row.target_user_id ?? ''))
-
 export function createSendStore(db, transaction, present) {
   const get = (id) => present && decode(db.prepare('SELECT * FROM sends WHERE send_id=?').get(id))
   const find = (key) => decode(db.prepare('SELECT * FROM sends WHERE request_key=?').get(key))
 
   function limit(row, now, limits, botLimit) {
-    const targetKey = targetKeyOf(row)
-    const targetExpr = "CASE WHEN chat_id != '' THEN chat_id ELSE COALESCE(target_user_id, '') END"
+    const chatId = row.chat_id ?? ''
+    const targetUserId = row.target_user_id ?? null
+    const sameTarget = "((chat_id != '' AND chat_id = ?) OR (target_user_id IS NOT NULL AND target_user_id = ?))"
     const counts = db.prepare(`SELECT count(*) AS total, max(attempted_at) AS last,
       count(*) FILTER (WHERE attempted_at > ?) AS minute,
-      count(*) FILTER (WHERE ${targetExpr} = ?) AS chat,
+      count(*) FILTER (WHERE ${sameTarget}) AS chat,
       count(*) FILTER (WHERE actor = ? AND trigger = 'bots') AS bot,
-      count(*) FILTER (WHERE ${targetExpr} = ? AND parent_id IS ? AND text_hash = ? AND bots = ? AND users = ?
+      count(*) FILTER (WHERE ${sameTarget} AND parent_id IS ? AND text_hash = ? AND bots = ? AND users = ?
         AND COALESCE(format, 'text') = ? AND attempted_at > ?) AS duplicate
       FROM sends WHERE attempted_at > ?`).get(
-      now - 60_000, targetKey, row.actor,
-      targetKey, row.parent_id, row.text_hash, JSON.stringify(row.bots), JSON.stringify(row.users),
+      now - 60_000, chatId, targetUserId, row.actor,
+      chatId, targetUserId, row.parent_id, row.text_hash, JSON.stringify(row.bots), JSON.stringify(row.users),
       row.format ?? 'text', now - 600_000, now - hour
     )
     if (counts.duplicate) return 'duplicate'
