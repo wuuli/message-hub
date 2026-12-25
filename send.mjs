@@ -1,11 +1,11 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { configure, InputError, readLocalConfig, sendingEnabled } from './config.mjs'
 import { isChatId, isMessageId, isOpenId, isThreadId } from './lark.mjs'
 import { openState } from './state.mjs'
 import { loadChannels } from './channels.mjs'
-import { confirmOwner, readSendText } from './send-cli.mjs'
+import { confirmOwner, confirmTerminal, readSendText } from './send-cli.mjs'
 import { createOrcaDelivery } from './orca-delivery.mjs'
 import { findOrcaEntry } from './orca-history.mjs'
 import { createWebhook } from './wakers/webhook/index.mjs'
@@ -19,6 +19,14 @@ export function localActor() {
   return 'local-' + hash(JSON.stringify([user.homedir, user.username])).slice(0, 12)
 }
 
+export function hasPlainTextMention(text) {
+  const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
+  let cleaned = normalized.replace(/(^|\r?\n)([`~]{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n)?\2[ \t]*(?=\r?\n|$)/g, '$1 ')
+  cleaned = cleaned.replace(/(``+)[^`\r\n]+?\1|`[^`\r\n]+`/g, ' ')
+  cleaned = cleaned.replace(/(?<![\w@])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w@])/g, ' ')
+  return cleaned.includes('@')
+}
+
 function validateText(text, mentions, maxChars) {
   const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
   if (!text.isWellFormed() || [...text].length > maxChars || (!normalized.trim() && !mentions.length) ||
@@ -26,7 +34,7 @@ function validateText(text, mentions, maxChars) {
       /@\s*(?:所有人|全体成员|all\b|everyone\b)|<\s*\/?\s*at\b|&lt;\s*at\b/iu.test(normalized)) {
     throw new InputError('正文为空、过长或含全员提及或原始提及标记。')
   }
-  return normalized.includes('@')
+  return hasPlainTextMention(normalized)
 }
 
 async function identify(orca, signal) {
@@ -45,6 +53,9 @@ function authorization(policy, caller, target, args, text) {
     return isAutomationId(selector) ? selector === caller.id : selector === caller.name
   })
   if (!rules.length) return
+  if (target.chatType === 'p2p' || args.toUser) {
+    throw new InputError('发送白名单不支持 bot 自动发送私聊。')
+  }
   const scoped = rules.filter(({ chats }) => chats.includes(target.chatId))
   const action = args.parentId ? 'reply' : 'send'
   const allowed = scoped.some(({ actions }) => actions.includes(action) &&
@@ -88,16 +99,93 @@ async function resolveBots(lark, state, identity, chatId, selectors, now, refres
   return resolveMembers(cache.members, selectors, '机器人')
 }
 
-async function destination(lark, parentId, chatId) {
+async function safeCall(obj, method, ...args) {
+  if (typeof obj?.[method] !== 'function') return null
+  try {
+    return await obj[method](...args)
+  } catch {
+    return null
+  }
+}
+
+async function resolveP2PPeer(lark, chatId) {
+  if (typeof lark.listP2PChats !== 'function') return { targetUserId: null, targetUserName: null }
+  try {
+    const { chats } = await lark.listP2PChats()
+    const match = chats.find((chat) => chat.chatId === chatId)
+    if (!match) return { targetUserId: null, targetUserName: null }
+    let targetUserName = match.name || null
+    if (match.targetId) {
+      const user = await safeCall(lark, 'getUser', match.targetId)
+      if (user?.name) targetUserName = user.name
+    }
+    return { targetUserId: match.targetId ?? null, targetUserName }
+  } catch {
+    return { targetUserId: null, targetUserName: null }
+  }
+}
+
+async function destination(lark, parentId, chatId, toUser) {
+  if (toUser) {
+    if (!isOpenId(toUser)) throw new InputError('请提供有效的飞书用户编号（ou_...）。')
+    let info = null
+    if (typeof lark.findDirectChat === 'function') {
+      info = await lark.findDirectChat(toUser)
+    } else if (typeof lark.getUser === 'function') {
+      const user = await lark.getUser(toUser)
+      info = user ? { user, chatId: user.p2pChatId ?? null } : null
+    } else {
+      throw new InputError('当前飞书客户端不支持私聊用户查询。')
+    }
+    if (!info?.user || !isOpenId(info.user.openId)) {
+      throw new InputError('找不到目标用户，请核对 open_id。')
+    }
+    if (info.chatId) await lark.checkChat(info.chatId)
+    return {
+      chatId: info.chatId ?? '',
+      threadId: null,
+      chatType: 'p2p',
+      targetUserId: info.user.openId,
+      targetUserName: info.user.name || null
+    }
+  }
   if (!parentId) {
     await lark.checkChat(chatId)
-    return { chatId, threadId: null }
+    const info = await safeCall(lark, 'chatInfo', chatId)
+    if (info?.p2p) {
+      const peer = await resolveP2PPeer(lark, chatId)
+      return {
+        chatId,
+        threadId: null,
+        chatType: 'p2p',
+        targetUserId: peer.targetUserId,
+        targetUserName: peer.targetUserName ?? info.name ?? null
+      }
+    }
+    return { chatId, threadId: null, chatType: 'group', targetUserId: null, targetUserName: null }
   }
   const parent = await lark.messageMetadata(parentId)
   if (parent?.message_id !== parentId || parent.deleted || !isChatId(parent.chat_id)) {
     throw new InputError('无法确认父消息及所在群。')
   }
-  return { chatId: parent.chat_id, threadId: isThreadId(parent.thread_id) ? parent.thread_id : null }
+  const info = await safeCall(lark, 'chatInfo', parent.chat_id)
+  if (info?.p2p) {
+    const peer = await resolveP2PPeer(lark, parent.chat_id)
+    return {
+      chatId: parent.chat_id,
+      threadId: isThreadId(parent.thread_id) ? parent.thread_id : null,
+      chatType: 'p2p',
+      targetUserId: peer.targetUserId,
+      targetUserName: peer.targetUserName ?? info.name ?? null
+    }
+  }
+  return {
+    chatId: parent.chat_id,
+    threadId: isThreadId(parent.thread_id) ? parent.thread_id : null,
+    chatType: 'group',
+    targetUserId: null,
+    targetUserName: null
+  }
 }
 
 async function verifyIdentity(state, lark, row) {
@@ -111,9 +199,21 @@ async function verifyIdentity(state, lark, row) {
 }
 
 function summary(row) {
-  const { send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status } = row
-  return { send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status,
-    ...(status === 'pending_confirm' && { preview: { text: row.text, bots: row.bots, users: row.users, in_thread: row.in_thread } }) }
+  const {
+    send_id, status, transport, chat_id, parent_id, message_id, reason, recall_status, copy_status,
+    format = 'text', chat_type = 'group', target_user_id = null, target_user_name = null
+  } = row
+  return {
+    send_id, status, transport, format, chat_type, chat_id,
+    ...(target_user_id ? { target_user_id, target_user_name } : {}),
+    parent_id, message_id, reason, recall_status, copy_status,
+    ...(status === 'pending_confirm' && {
+      preview: {
+        chat_type, target_user_id, target_user_name, format,
+        text: row.text, bots: row.bots, users: row.users, in_thread: row.in_thread
+      }
+    })
+  }
 }
 
 function existing(row, fingerprint) {
@@ -121,8 +221,22 @@ function existing(row, fingerprint) {
   return summary(row)
 }
 
-async function preview(row, lark, recall) {
-  const lines = [recall ? '撤回已发送的消息' : '以本人身份发送', `群 ${row.chat_id}`]
+export async function buildPreview(row, lark, recall = false) {
+  const lines = [recall ? '撤回已发送的消息' : '以本人身份发送']
+  if (row.chat_type === 'p2p') {
+    lines.push('目标类型：私聊（P2P）')
+    const recipient = row.target_user_name && row.target_user_id
+      ? `${row.target_user_name}（${row.target_user_id}）`
+      : (row.target_user_name ?? row.target_user_id ?? '未知')
+    lines.push(`接收人：${recipient}`)
+    lines.push(`私聊会话：${row.chat_id || '（首次私聊，发送时自动创建）'}`)
+  } else {
+    const info = await safeCall(lark, 'chatInfo', row.chat_id)
+    lines.push('目标类型：群聊')
+    lines.push(`群 ${row.chat_id}${info?.name ? `（${info.name}）` : ''}`)
+  }
+  const format = row.format ?? 'text'
+  lines.push(`格式：${format === 'markdown' ? 'Markdown 富文本（markdown）' : '纯文本（text）'}`)
   if (recall) lines.push(`消息 ${row.message_id ?? row.internal_id}`)
   if (row.parent_id) {
     lines.push(`回复 ${row.parent_id}${row.in_thread ? '（话题内）' : ''}`)
@@ -133,8 +247,12 @@ async function preview(row, lark, recall) {
       lines.push(`父消息摘要 ${excerpt}`)
     }
   }
-  for (const user of row.users) lines.push(`@ 真人 ${user.name}（${user.id}）`)
-  for (const bot of row.bots) lines.push(`@ 机器人 ${bot.name}（${bot.id}）`)
+  if (!row.users.length && !row.bots.length) {
+    lines.push('提及：无')
+  } else {
+    for (const user of row.users) lines.push(`@ 真人 ${user.name}（${user.id}）`)
+    for (const bot of row.bots) lines.push(`@ 机器人 ${bot.name}（${bot.id}）`)
+  }
   lines.push('', '正文', row.text ?? '（已到期）')
   return lines.join('\r\n')
 }
@@ -146,8 +264,12 @@ function copyRoute(config) {
 async function copyOwner(row, config, signal) {
   const route = copyRoute(config)
   if (!route) return false
-  const payload = { type: 'send_receipt', send_id: row.send_id, chat_id: row.chat_id, parent_id: row.parent_id,
-    message_id: row.message_id, bot_count: row.bots.length, chars: [...row.text].length }
+  const payload = {
+    type: 'send_receipt', send_id: row.send_id, chat_id: row.chat_id, chat_type: row.chat_type ?? 'group',
+    ...(row.target_user_id ? { target_user_id: row.target_user_id } : {}),
+    format: row.format ?? 'text', parent_id: row.parent_id,
+    message_id: row.message_id, bot_count: row.bots.length, chars: [...row.text].length
+  }
   if (route.orca) {
     const client = createOrcaDelivery({ entry: findOrcaEntry(config.orcaEntry), target: route.orca,
       signal, timeout: config.postTimeoutMs })
@@ -165,7 +287,12 @@ async function configuredTransport(config, context) {
 
 function checkedResult(result) {
   if (result?.status === 'sent' && typeof result.internalId === 'string' && /^[1-9]\d*$/.test(result.internalId)) {
-    return { status: 'sent', internalId: result.internalId, messageId: isMessageId(result.messageId) ? result.messageId : null }
+    return {
+      status: 'sent',
+      internalId: result.internalId,
+      messageId: isMessageId(result.messageId) ? result.messageId : null,
+      chatId: isChatId(result.chatId) ? result.chatId : null
+    }
   }
   if (result?.status === 'failed') {
     const known = ['auth', 'rate', 'breaker', 'mapping', 'rejected', 'protocol', 'identity']
@@ -176,7 +303,14 @@ function checkedResult(result) {
 
 async function checkPending(row, state, lark, identity, policy, now) {
   validateText(row.text, [...row.bots, ...row.users], policy.limits.maxChars)
-  const target = await destination(lark, row.parent_id, row.chat_id)
+  if (row.chat_type === 'p2p' && row.target_user_id && !row.chat_id) {
+    const target = await destination(lark, null, null, row.target_user_id)
+    if (target.targetUserId !== row.target_user_id) {
+      throw new InputError('私聊目标用户已变化，请重新提交。')
+    }
+    return
+  }
+  const target = await destination(lark, row.parent_id, row.chat_id, null)
   const bots = await resolveBots(lark, state, identity, target.chatId, row.bots.map(({ id }) => id), now(), true)
   const users = await resolveUsers(lark, target.chatId, row.users.map(({ id }) => id))
   if (target.chatId !== row.chat_id || target.threadId !== row.thread_id || JSON.stringify(bots) !== JSON.stringify(row.bots) ||
@@ -209,11 +343,12 @@ async function deliver(store, row, client, now, copy, config, signal) {
 }
 
 export async function executeSend(args, { root, signal, larkClient, orcaClient, now = Date.now,
-  confirm = confirmOwner, transport = configuredTransport, copy = copyOwner, input = process.stdin, mcp = false }) {
+  confirm = confirmOwner, terminalConfirm = confirmTerminal, transport = configuredTransport, copy = copyOwner,
+  input = process.stdin, output = process.stdout, interactive = undefined, mcp = false }) {
   const config = readConfig(root)
   const policy = config.send
   if (args.transport && args.transport !== policy.transport) throw new InputError('命令传输与配置不一致。')
-  if (args.command === 'send' && (!sendingEnabled(config) || (mcp && (policy.trigger !== 'bots' || args.action || args.stdin)))) {
+  if (args.command === 'send' && (!sendingEnabled(config) || (mcp && (policy.trigger !== 'bots' || args.action || args.stdin || args.interactive === true)))) {
     throw new InputError('请检查网页插件、发送开关和触发档位。')
   }
   const state = openState(join(root, '.bridge'), true, false)
@@ -244,7 +379,7 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
       if (recall ? row.recall_status : row.status !== 'pending_confirm') return summary(row)
       const identity = await verifyIdentity(state, lark, row)
       if (!recall) await checkPending(row, state, lark, identity, policy, now)
-      if (!await confirm(await preview(row, lark, recall))) return summary(row)
+      if (!await confirm(await buildPreview(row, lark, recall))) return summary(row)
       const client = await prepare(row)
       if (recall) return await recallMessage(store, row, client, now)
       const claimed = store.confirm(args.id, now(), policy.limits)
@@ -252,31 +387,62 @@ export async function executeSend(args, { root, signal, larkClient, orcaClient, 
       return await deliver(store, claimed, client, now, copy, config, signal)
     }
 
+    const format = args.format ?? 'text'
+    if (!['text', 'markdown'].includes(format)) throw new InputError('格式仅支持 text 或 markdown。')
     const text = args.stdin ? await readSendText(input, policy.limits.maxChars) : args.text
     const containsAt = validateText(text, [...args.mentions, ...args.users], policy.limits.maxChars)
     const caller = await identify(orcaClient(config, signal), signal)
+    const isTty = interactive !== undefined ? Boolean(interactive) : Boolean(input?.isTTY && output?.isTTY)
+    if (args.interactive === true && (mcp || caller || args.stdin || !isTty)) {
+      throw new InputError('单步终端确认仅支持本机交互终端人工调用。')
+    }
     const actor = caller?.id ?? localActor()
+    const requestKey = args.key ?? (isTty && !mcp && !caller && !args.stdin ? `tty-${randomUUID()}` : null)
+    if (!requestKey) throw new InputError('请提供 --request-key。')
     const fields = [actor, args.parentId, args.chatId, args.inThread, args.mentions, text]
     if (args.users.length) fields.push(args.users)
+    if (args.toUser) fields.push({ toUser: args.toUser })
+    if (format !== 'text') fields.push({ format })
     const fingerprint = hash(JSON.stringify(fields))
-    const previous = store.find(args.key)
+    const previous = store.find(requestKey)
     if (previous) return existing(previous, fingerprint)
     const identity = await verifyIdentity(state, lark)
-    const target = await destination(lark, args.parentId, args.chatId)
+    const target = await destination(lark, args.parentId, args.chatId, args.toUser)
+    if (target.chatType === 'p2p' && (args.mentions.length || args.users.length)) {
+      throw new InputError('私聊不支持 @ 提及机器人或成员。')
+    }
     const rule = authorization(policy, caller, target, args, text)
-    // Human mentions, including ambiguous plain-text @ markers, always need a desktop confirmation.
+    // Human mentions, including ambiguous plain-text @ markers, always need explicit owner confirmation.
     const botLimit = args.users.length || containsAt ? undefined : rule?.perHour
     if (botLimit && !copyRoute(config)) throw new InputError('请配置本人接收发送抄送的 send.notifyRoute。')
-    const bots = await resolveBots(lark, state, identity, target.chatId, args.mentions, now(), Boolean(rule?.onlyMentionBot))
+    const bots = target.chatType === 'p2p'
+      ? []
+      : await resolveBots(lark, state, identity, target.chatId, args.mentions, now(), Boolean(rule?.onlyMentionBot))
     if (rule?.onlyMentionBot && bots[0]?.id !== rule.onlyMentionBot) {
       throw new InputError('白名单只允许提及指定机器人。')
     }
-    const users = await resolveUsers(lark, target.chatId, args.users)
+    const users = target.chatType === 'p2p'
+      ? []
+      : await resolveUsers(lark, target.chatId, args.users)
     const client = botLimit && await prepare({ owner_id: identity.ownerId, app_id: identity.appId })
-    const { row, claimed } = store.create({ ...args, ...identity, ...target, actor, fingerprint, bots, users, text,
-      transport: policy.transport, trigger: botLimit ? 'bots' : 'owner', textHash: hash(text) }, now(), policy.limits, botLimit)
-    if (!claimed) return existing(row, fingerprint)
-    return await deliver(store, claimed, client, now, copy, config, signal)
+    const { row, claimed } = store.create({
+      ...args, key: requestKey, format, ...identity, ...target, actor, fingerprint, bots, users, text,
+      transport: policy.transport, trigger: botLimit ? 'bots' : 'owner', textHash: hash(text)
+    }, now(), policy.limits, botLimit)
+    if (claimed) return await deliver(store, claimed, client, now, copy, config, signal)
+
+    const useTerminalConfirm = !mcp && !caller && !args.stdin && !botLimit && isTty && args.interactive !== false
+    if (useTerminalConfirm && row.status === 'pending_confirm') {
+      const previewText = await buildPreview(row, lark, false)
+      const confirmed = await terminalConfirm(previewText, { input, output, signal })
+      if (!confirmed) return summary(row)
+      await checkPending(row, state, lark, identity, policy, now)
+      const prepared = await prepare(row)
+      const claimedNow = store.confirm(row.send_id, now(), policy.limits)
+      if (!claimedNow) return summary(store.get(row.send_id))
+      return await deliver(store, claimedNow, prepared, now, copy, config, signal)
+    }
+    return existing(row, fingerprint)
   } finally {
     state.close()
   }

@@ -4,7 +4,7 @@ import { dataRoot } from './installation.mjs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { configure, InputError, readLocalConfig } from './config.mjs'
-import { createLark, findLarkEntry, isChatId, isMessageId, isThreadId, LarkError } from './lark.mjs'
+import { createLark, findLarkEntry, isChatId, isMessageId, isOpenId, isThreadId, LarkError } from './lark.mjs'
 import { createBotSource, heartbeatMs } from './sources/lark-bot/index.mjs'
 import { createCommentReader } from './sources/lark-bot/comment-details.mjs'
 import { appendLog, appendUnexpectedError, logLine } from './log.mjs'
@@ -45,11 +45,12 @@ const usage = `用法：
   node cli.mjs status <完整消息编号> --route 名称
   node cli.mjs add-chat <群编号或定位链接> [--route 名称]
   node cli.mjs remove-chat <群编号或定位链接>
-  node cli.mjs find-chat --query <关键词> | read <消息编号...> | context <群或话题编号> | ack-update${markUsage}${subscriptionUsage}${sendUsage}`
+  node cli.mjs find-chat --query <关键词> | find-user --query <关键词> [--json] | find-dm --user <用户编号> [--json]
+  node cli.mjs read <消息编号...> | context <群或话题编号> | ack-update${markUsage}${subscriptionUsage}${sendUsage}`
 export const operationNames = [
   'wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox',
   'doc-poll', 'import-doc-subs', 'export-doc-subs',
-  'read', 'context', 'doctor', 'status', 'find-chat', 'ack-update', 'reconcile'
+  'read', 'context', 'doctor', 'status', 'find-chat', 'find-user', 'find-dm', 'ack-update', 'reconcile'
 ]
 
 export function readArgs(args) {
@@ -144,6 +145,32 @@ export function readArgs(args) {
     const query = args[2].trim()
     if (query && [...query].length <= 64) return { command: args[0], query }
     throw new InputError('请输入 1 至 64 字的群名关键词。')
+  }
+  if (args[0] === 'find-user') {
+    const flags = new Map()
+    for (let i = 1; i < args.length; i += 1) {
+      const flag = args[i]
+      if (flags.has(flag)) throw new InputError(usage)
+      if (flag === '--json') flags.set(flag, true)
+      else if (flag === '--query' && typeof args[i + 1] === 'string') flags.set(flag, args[++i])
+      else throw new InputError(usage)
+    }
+    const query = flags.get('--query')?.trim() ?? ''
+    if (!query || [...query].length > 50) throw new InputError('请输入 1 至 50 字的用户关键词或邮箱。')
+    return { command: 'find-user', query, json: flags.has('--json') }
+  }
+  if (args[0] === 'find-dm') {
+    const flags = new Map()
+    for (let i = 1; i < args.length; i += 1) {
+      const flag = args[i]
+      if (flags.has(flag)) throw new InputError(usage)
+      if (flag === '--json') flags.set(flag, true)
+      else if (flag === '--user' && typeof args[i + 1] === 'string') flags.set(flag, args[++i])
+      else throw new InputError(usage)
+    }
+    const userId = flags.get('--user')
+    if (!isOpenId(userId)) throw new InputError('请提供有效的飞书用户编号（ou_...）。')
+    return { command: 'find-dm', userId, json: flags.has('--json') }
   }
   if (args.length === 2 && args[0] === 'run' && args[1] === '--scheduled') {
     return { command: 'run', scheduled: true }

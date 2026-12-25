@@ -64,10 +64,15 @@ export async function runChannel({ name, plugin, options }, { root, signal, stat
   }
   try {
     const { auth, chatInfo, messageMetadata, list, messageTopic, latestMetadata } = lark
+    const watchedChats = (at = Date.now()) => [...new Set([
+      ...watchChats,
+      ...(state.get('trackedTopics') ?? []).filter((topic) => topic.expiresAt > at).map((topic) => topic.chatId),
+      ...state.subscriptions.list(at).map((item) => item.chat_id)
+    ].filter(isChatId))]
     const watched = (chatId, at) => watchChats.includes(chatId) ||
       (state.get('trackedTopics') ?? []).some((topic) => topic.chatId === chatId && topic.expiresAt > at) ||
       state.subscriptions.list(at).some((item) => item.chat_id === chatId)
-    await plugin.start({ options, signal, kv, watched, observeMentions,
+    await plugin.start({ options, signal, kv, watched, watchedChats, observeMentions,
       lark: { auth, chatInfo, messageMetadata, list, messageTopic, latestMetadata },
       secrets: secrets ?? plugin.credentialStore?.(root), hint, notify: notice, log: report })
   } catch {
