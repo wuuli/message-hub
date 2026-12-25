@@ -19,41 +19,71 @@ export function localActor() {
   return 'local-' + hash(JSON.stringify([user.homedir, user.username])).slice(0, 12)
 }
 
+const FENCE_ANY = /^(?:[ \t]*(?:>|[-*+]|\d+[.)]))*[\s\x1c-\x1f\x85]*(?:`{3,}|~{3,})/
+const FENCE_OPEN = /^ {0,3}```[ \t]*[\w+#.-]*[ \t]*$/
+const FENCE_CLOSE = /^ {0,3}```[ \t]*$/
+const FENCE_INNER_BACKTICK = /^[\s\x1c-\x1f\x85]*`{3,}/
+
 function stripFencedCodeBlocks(text) {
+  if (/\r(?!\n)/.test(text)) return text
   const lines = text.split(/\r?\n/)
   const out = []
-  let fence = null
-  let buf = []
+  let inFence = false
   for (const line of lines) {
-    if (!fence) {
-      const m = line.match(/^(`{3,}|~{3,})([^\r\n]*)$/)
-      if (m && !m[2].includes('@') && (m[1][0] !== '`' || !m[2].includes('`'))) {
-        fence = { ch: m[1][0], len: m[1].length }
-        buf = [line]
+    if (!inFence) {
+      if (FENCE_OPEN.test(line)) {
+        inFence = true
+      } else if (FENCE_ANY.test(line)) {
+        return text
       } else {
         out.push(line)
       }
       continue
     }
-    const close = line.match(/^(`{3,}|~{3,})[ \t]*$/)
-    if (close && close[1][0] === fence.ch && close[1].length >= fence.len) {
-      if (close[1].length === fence.len) out.push(' ')
-      else out.push(...buf, line)
-      fence = null
-      buf = []
-    } else {
-      buf.push(line)
+    if (FENCE_CLOSE.test(line)) {
+      out.push(' ')
+      inFence = false
+    } else if (FENCE_INNER_BACKTICK.test(line)) {
+      return text
     }
   }
-  if (fence) out.push(...buf)
-  return out.join('\n')
+  return inFence ? text : out.join('\n')
+}
+
+function stripInlineCodeSpans(text) {
+  return text.split(/\r?\n/).map((line) => {
+    let out = ''
+    let i = 0
+    while (i < line.length) {
+      if (line[i] !== '`') {
+        out += line[i++]
+        continue
+      }
+      let j = i
+      while (j < line.length && line[j] === '`') j++
+      const k = j - i
+      let p = j
+      let closeEnd = -1
+      while (p < line.length) {
+        if (line[p] !== '`') { p++; continue }
+        let q = p
+        while (q < line.length && line[q] === '`') q++
+        if (q - p === k) { closeEnd = q; break }
+        p = q
+      }
+      if (closeEnd === -1) return line
+      out += ' '
+      i = closeEnd
+    }
+    return out
+  }).join('\n')
 }
 
 export function hasPlainTextMention(text) {
-  const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
-  let cleaned = stripFencedCodeBlocks(normalized)
-  cleaned = cleaned.replace(/(``+)[^`\r\n]+?\1|`[^`\r\n]+`/g, ' ')
+  let cleaned = stripFencedCodeBlocks(text)
+  cleaned = stripInlineCodeSpans(cleaned)
   cleaned = cleaned.replace(/(?<![\w@])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w@])/g, ' ')
+  cleaned = cleaned.normalize('NFKC').replace(/\p{Cf}/gu, '')
   return cleaned.includes('@')
 }
 
@@ -64,7 +94,7 @@ function validateText(text, mentions, maxChars) {
       /@\s*(?:所有人|全体成员|all\b|everyone\b)|<\s*\/?\s*at\b|&lt;\s*at\b/iu.test(normalized)) {
     throw new InputError('正文为空、过长或含全员提及或原始提及标记。')
   }
-  return hasPlainTextMention(normalized)
+  return hasPlainTextMention(text)
 }
 
 async function identify(orca, signal) {

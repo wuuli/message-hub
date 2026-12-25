@@ -529,27 +529,63 @@ test('DM send (--to-user and P2P --chat), --format markdown, SQLite migration, a
 })
 
 test('email addresses and inline/fenced code @ markers do not falsely trigger owner confirmation', async (t) => {
-  // Pure unit checks for hasPlainTextMention
+  // Pure unit checks for hasPlainTextMention (valid code & emails -> false)
   assert.equal(hasPlainTextMention('请联系 alice@example.com 或 dev.ops+1@sub.corp.cn'), false)
   assert.equal(hasPlainTextMention('安装包 `@wuuli/message-hub` 已更新'), false)
+  assert.equal(hasPlainTextMention('run ``a`@张三`b`` now'), false)
   assert.equal(hasPlainTextMention('示例：\n```ts\n@Injectable()\nconst mail = "a@b"\n```'), false)
-  assert.equal(hasPlainTextMention('示例：\n~~~py\n@dataclass\nclass A: pass\n~~~'), false)
+  assert.equal(hasPlainTextMention('示例：\n  ```py\n@dataclass\nclass A: pass\n  ```'), false)
+  assert.equal(hasPlainTextMention('```\n```'), false)
+  assert.equal(hasPlainTextMention('~~~py\nprint("hello")\n~~~'), false)
+
+  // Real mentions & B1 adversarial cases -> true
   assert.equal(hasPlainTextMention('请 @member 帮忙看下'), true)
+  assert.equal(hasPlainTextMention('请 ＠张三 看下'), true)
   assert.equal(hasPlainTextMention('发给 alice@example.com 并请 @bob 复核'), true)
   assert.equal(hasPlainTextMention('未闭合 ```js\n@bob'), true)
   assert.equal(hasPlainTextMention('发给 @alice@example.com'), true)
-  // B1 adversarial cases: mixed fences, non-line-start closing fence, longer-fence smuggling, info-string @, and empty block
   assert.equal(hasPlainTextMention('`~`\n@张三 请看下\n`~`'), true)
   assert.equal(hasPlainTextMention('```\n@张三 请看下\nfoo```'), true)
   assert.equal(hasPlainTextMention('```\nhello\n````\n@张三 请看下\n```'), true)
   assert.equal(hasPlainTextMention('```\n@张三 请看下\n````'), true)
   assert.equal(hasPlainTextMention('```@张三\n```'), true)
-  assert.equal(hasPlainTextMention('```\n```'), false)
   assert.equal(hasPlainTextMention('```\n```\n@张三'), true)
 
-  // Integration check: allowlisted bot sending email / code @ auto-sends without false pending_confirm
+  // R2-B1 adversarial cases: fence parity inversions & CommonMark/renderer differentials -> fail-closed (true)
+  assert.equal(hasPlainTextMention(' ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('  ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('   ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention(' ~~~\nhello\n~~~\n@张三 请看下\n~~~'), true)
+  assert.equal(hasPlainTextMention('  ~~~\nhello\n~~~\n@张三 请看下\n~~~'), true)
+  assert.equal(hasPlainTextMention('示例：\n~~~py\n@dataclass\nclass A: pass\n~~~'), true)
+  assert.equal(hasPlainTextMention('    ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('\t```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n    ```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n\t```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n````\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('````\n@张三 请看下\n````'), true)
+  assert.equal(hasPlainTextMention('````\n```\n@张三 请看下\n````'), true)
+  assert.equal(hasPlainTextMention('```foo@bar.com\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```js foo\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```js`x\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```js\nhello\n```js\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\n@张三\n```\n```\nhello'), true)
+  assert.equal(hasPlainTextMention('- ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\r```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('\u00a0```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('\uff40\uff40\uff40\n@张三 请看下\n\uff40\uff40\uff40'), true)
+  assert.equal(hasPlainTextMention('\uff40@张三 请看下\uff40'), true)
+
+  // R2-N1 adversarial cases: unpaired inline backtick runs -> fail-closed (true)
+  assert.equal(hasPlainTextMention('``@张三 请看下`'), true)
+  assert.equal(hasPlainTextMention('`@张三 请看下``'), true)
+  assert.equal(hasPlainTextMention('```@张三 请看下``'), true)
+  assert.equal(hasPlainTextMention('``unclosed `@张三 请看下`'), true)
+  assert.equal(hasPlainTextMention('`@foo` 请 @张三 看下'), true)
+
+  // Integration check: allowlisted bot sending email / valid code @ auto-sends without false pending_confirm
   const f = fixture(t)
-  f.config.send.bots[1].perHour = 10
+  f.config.send.bots[1].perHour = 20
   f.save()
   f.as(beta)
   const emailSend = await f.run(message('mail-ok', '反馈请发至 alice@example.com 邮箱'))
@@ -557,16 +593,32 @@ test('email addresses and inline/fenced code @ markers do not falsely trigger ow
   f.advance(5000)
   const codeSend = await f.run(message('code-ok', '请检查 `@scope/pkg` 和\n```js\n@Decorator\n```'))
   assert.equal(codeSend.status, 'sent')
-  f.advance(5000)
+  f.advance(65_000)
+  const nestedCodeSend = await f.run(message('nested-code-ok', '请检查 ``a`@scope/pkg`b`` 示例'))
+  assert.equal(nestedCodeSend.status, 'sent')
+  f.advance(65_000)
   // Real plain-text @ STILL requires owner confirmation
   const realMention = await f.run(message('real-at', '联系 alice@example.com 后 @member 确认'))
   assert.equal(realMention.status, 'pending_confirm')
-  // B1 regression: malformed mixed or non-line-start closing fences CANNOT bypass trigger='bots' confirmation
-  const mixedFence = await f.run(message('b1-mixed-fence', '`~`\n@张三 请看下\n`~`'))
-  assert.equal(mixedFence.status, 'pending_confirm')
-  const trailingClose = await f.run(message('b1-trailing-close', '```\n@张三 请看下\nfoo```'))
-  assert.equal(trailingClose.status, 'pending_confirm')
-  assert.equal(f.sent.length, 2)
+  // B1 / R2-B1 / R2-N1 regressions: malformed fences, parity inversions, and unpaired backticks CANNOT bypass trigger='bots'
+  const blockedPayloads = [
+    ['b1-mixed-fence', '`~`\n@张三 请看下\n`~`'],
+    ['b1-trailing-close', '```\n@张三 请看下\nfoo```'],
+    ['r2-b1-space-bt', ' ```\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-space-tilde', ' ~~~\nhello\n~~~\n@张三 请看下\n~~~'],
+    ['r2-b1-3-4-3', '```\nhello\n````\n```\n@张三 请看下\n```'],
+    ['r2-b1-email-info', '```foo@bar.com\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-4space', '    ```\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-tab', '\t```\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-gt3-inner', '````\n```\n@张三 请看下\n````'],
+    ['r2-b1-unclosed-tail', '```\n@张三 请看下\n```\n```\nhello'],
+    ['r2-n1-unpaired', '``@张三 请看下`']
+  ]
+  for (const [key, payload] of blockedPayloads) {
+    const res = await f.run(message(key, payload))
+    assert.equal(res.status, 'pending_confirm', `expected pending_confirm for ${key}`)
+  }
+  assert.equal(f.sent.length, 3)
   // Mass mention inside code block STILL rejected
   await assert.rejects(f.run(message('mass-in-code', '```\n@everyone\n```')), InputError)
 })
