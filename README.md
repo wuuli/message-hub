@@ -16,15 +16,20 @@
 | `read` | `read <消息编号...>` | 读取 1 至 50 个消息编号的正文 |
 | `context` | `context <群或话题编号>` | 最新 10 条上下文，按发送时间倒序 |
 | `find-chat` | `find-chat --query <关键词>` | 搜索用户可读群 |
+| `find-user` | `find-user --query <关键词> [--json]` | 只读搜索用户并返回 `open_id` 与已有私聊编号 |
+| `find-dm` | `find-dm --user <用户编号> [--json]` | 只读查询指定用户的私聊会话编号与状态 |
 | `status` | `status` | 查看路由、订阅、游标、登录和任务 |
 | `doctor` | `doctor --json` | 逐项报告，包括包、版本、通道、更新结果和 MCP |
 | `ack-update` | `ack-update` | 确认并清除回退告警 |
 | `reconcile` | `reconcile <完整消息编号> --route <路由> --verified <证据>` 或 `--closed <原因>` | 逐条登记已核实送达或人工结案 |
-| `send` | `send --reply-to <父消息> --in-thread --mention-bot <机器人> --request-key <唯一键>` | 仅在网页发送及 `bots` 档位开启时提供，自动识别当前 Orca bot |
+| `send` | `send (--reply-to <父消息> [--in-thread] \| --chat <会话> \| --to-user <用户>) [--format text\|markdown] --request-key <唯一键>` | 仅在网页发送及 `bots` 档位开启时提供，自动识别当前 Orca bot |
 
-### 网页账号（Windows）
+### 网页账号与 LarkAgentX 通道
 
-网页插件默认关闭。使用 `lark-cli` 用户来源时，在 `config.local.json` 的 `plugins` 数组中将 `web` 的 `enabled` 设为 `true` 即可管理账号。`options.receive`、`options.send` 和顶层 `send.enabled` 分别控制收发。当前阶段已接入登录探测，长连接和网页传输在后续版本接入。
+网页插件默认关闭。使用 `lark-cli` 用户来源时，可在 `config.local.json` 的 `plugins` 数组中启用内置 `web` 或外置 `larkagentx` 通道插件（二选一）。`options.receive`、`options.send` 和顶层 `send.enabled` 分别控制收发。
+
+- 启用 `larkagentx`（`enabled: true`）时，`options.receive` 默认开启（`true`），通过长连接元数据流触发早醒轮询并由官方 `lark-cli` 权威拉取入库；显式配置 `options.receive: false` 可作为应急关断开关。遇登录过期告警一次后停止重连，遇 429 或连续异常自动熔断并退回 60 秒常规轮询。`doctor` 会分别检查 `larkagentx_bridge` 与 `larkagentx_channel`。
+- 启用 `web` 时，`options.receive` 默认关闭，在 Windows 交互终端按以下步骤管理账号：
 
 1. 本人在至少 66 列、35 行的 Windows 交互终端执行 `message-hub web login`。用飞书扫描终端二维码，在手机上核对并确认，二维码最多显示 180 秒。
 2. `message-hub doctor` 显示当前用户是否能解密凭据以及保存天数。插件启用、存在凭据且通道可用时，它会向飞书请求一张临时票据验证登录。凭据由 Windows 当前用户范围的 DPAPI 保护，密文保存在数据目录的 `web/session.dpapi`。
@@ -48,11 +53,13 @@
 
 `threadReplyOnly: true` 限定只能回复已有话题，须同时提供父消息和 `--in-thread`。`onlyMentionBot` 填指定机器人的开放平台编号时，正文只能包含对它的一次提及。两项限制适用于该 bot 在同一群的所有规则。新增 bot、群或动作须经账号本人批准。以本人身份发送时跳过「拉机器人入群」检查。
 
-指定 `--chat <群编号>` 可发新消息。指定 `--reply-to <父消息编号>` 可回复，另加 `--in-thread` 进入话题。可单独使用 `--mention-bot`，群内同名机器人需使用编号。正文可用 `--text` 或 `--text-file -` 从标准输入读取。MCP 的参数是 `request_key`、`chat` 或 `reply_to`、`in_thread`、`mention_bot` 数组、`text` 和 `transport`（`web`）。
+指定 `--chat <群或私聊编号>` 可发新消息，指定 `--to-user <用户 open_id>` 可按人发起或续发私聊（与 `--chat`、`--reply-to` 互斥，首次私聊或空私聊无需历史消息位置）。指定 `--reply-to <父消息编号>` 可回复，另加 `--in-thread` 进入话题。群聊可单独使用 `--mention-bot`，群内同名机器人需使用编号。可用 `--format text|markdown` 指定纯文本（默认）或 Markdown 富文本格式。正文可用 `--text` 或 `--text-file -` 从标准输入读取。MCP 的参数是 `request_key`、`chat` / `reply_to` / `to_user`、`format`、`in_thread`、`mention_bot` 数组、`mention_user` 数组、`text` 和 `transport`（`web` 或 `larkagentx`）。发送白名单不开放 bot 自动发私聊，现有 `onlyMentionBot` 和 `threadReplyOnly` 约束保持不变。
 
-提及真人使用 `--mention-user <成员编号>` 或 MCP 的 `mention_user` 数组。即使调用方已在白名单中，提及真人或同时提及真人和机器人也要由本人逐条确认。正文中直接输入的 `@` 按文字保留，并转本人确认。全员提及、原始提及标签和超出白名单范围的请求会被拒绝。
+提及真人使用 `--mention-user <成员编号>` 或 MCP 的 `mention_user` 数组。即使调用方已在白名单中，提及真人或同时提及真人和机器人也要由本人逐条确认。正文中直接输入的 `@` 按文字保留并转本人确认，已自动排除合法邮箱地址、行内代码及代码块中的 `@` 以避免误伤。全员提及、原始提及标签和超出白名单范围的请求会被拒绝。
 
-每个请求使用独立的 `--request-key`，重试沿用原键。两次尝试至少间隔 5 秒，默认每分钟 2 条、每小时 20 条、每群每小时 10 条。同一去向和父消息下 10 分钟内拦截重复内容。结果为 `unknown` 时请本人核实，重复提交同一请求只返回已有记录。`message-hub sends [--limit 条数]` 列出摘要，`message-hub sends show <发送编号>` 查看详情。原文保留 90 天，守护进程每小时及访问发送记录时清理到期原文，保留 SHA-256。`doctor` 显示策略和结果不明的记录数。
+本人在本机交互终端人工执行 `send` 时，会展示结构化预览（目标类型与接收对象、格式、提及清单与正文预览）并支持单步 `y/yes` 确认；加 `--no-interactive` 可退回两步 `pending_confirm` + `send confirm`。非交互终端、管道输入（`--text-file -`）、MCP 与 bot 调用始终严格走原有闸门与确认机制，不可绕过。
+
+每个请求使用独立的 `--request-key`（仅本机交互终端显式 `--interactive` 可省略自动生成），重试沿用原键。两次尝试至少间隔 5 秒，默认每分钟 2 条、每小时 20 条、每群/每私聊每小时 10 条。同一去向、父消息和格式下 10 分钟内拦截重复内容。外部桥接超时、解析异常或返回 `unknown` 时严格落库为 `unknown` 且不自动重试，请本人核实后再决定操作。`message-hub sends [--limit 条数]` 列出摘要（含格式与私聊目标字段），`message-hub sends show <发送编号>` 查看详情。原文保留 90 天，守护进程每小时及访问发送记录时清理到期原文，保留 SHA-256。`doctor` 显示策略和结果不明的记录数。
 
 ### 投递对账
 

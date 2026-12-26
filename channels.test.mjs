@@ -122,8 +122,16 @@ test('channel errors keep polling alive and send metadata-only notices through m
       return { ok: true }
     }
   }))
-  const source = { init: async () => ({}) }
-  const checker = createChecker({ routes, log, signal, state, now, source })
+  const source = {
+    init: async () => ({}),
+    health: async () => ({}),
+    poll: async () => ({
+      events: [{ type: 'chat_update', chat_id: 'oc_activity', message_id: 'om_act1', time: new Date(now()).toISOString(), sender: { id: 'ou_other' } }],
+      cursors: { time: now(), complete: true, more: false }
+    })
+  }
+  const activeChats = []
+  const checker = createChecker({ routes, log, signal, state, now, since: 999_000, source, onChatActivity: (chatId) => activeChats.push(chatId) })
   const plugin = {
     async start(ctx) {
       assert.equal(ctx.lark.addReaction, undefined)
@@ -131,6 +139,7 @@ test('channel errors keep polling alive and send metadata-only notices through m
       ctx.kv('binding').set('cursor', 42)
       assert.equal(ctx.kv('binding').get('cursor'), 42)
       assert.equal(state.get('cursor'), null)
+      ctx.log('mapping')
       ctx.log('private error')
       await ctx.notify('mentioned', 'private error')
       await ctx.notify('channel_login_expired', 'auth')
@@ -139,8 +148,11 @@ test('channel errors keep polling alive and send metadata-only notices through m
   }
   await runChannel({ ...enabled[0], plugin }, { state, signal, log, lark: { addReaction() {} }, notify: checker.notify })
   assert.equal((await checker.poll()).complete, true)
+  assert.deepEqual(activeChats, ['oc_activity'])
   assert.equal(delivered.length, 2)
   assert.doesNotMatch(JSON.stringify([logs, delivered]), /private error/)
+  assert.ok(logs.some((line) => line.includes('通道异常（mapping）')))
+  assert.ok(logs.some((line) => line.includes('通道异常（protocol）')))
   for (const { type, payload } of delivered) {
     assert.deepEqual(payload, { type, channel: 'web', reason: type === 'channel_degraded' ? 'protocol' : 'auth',
       time: new Date(now()).toISOString() })

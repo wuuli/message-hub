@@ -97,8 +97,21 @@ function prepareSchema(db) {
       ${subscriptionSchema}
       ${sendSchema}
     `)
-    if (!db.prepare('PRAGMA table_info(sends)').all().some(({ name }) => name === 'users')) {
+    const sendColumns = db.prepare('PRAGMA table_info(sends)').all().map(({ name }) => name)
+    if (!sendColumns.includes('users')) {
       db.exec("ALTER TABLE sends ADD COLUMN users TEXT NOT NULL DEFAULT '[]'")
+    }
+    if (!sendColumns.includes('format')) {
+      db.exec("ALTER TABLE sends ADD COLUMN format TEXT NOT NULL DEFAULT 'text'")
+    }
+    if (!sendColumns.includes('chat_type')) {
+      db.exec("ALTER TABLE sends ADD COLUMN chat_type TEXT NOT NULL DEFAULT 'group'")
+    }
+    if (!sendColumns.includes('target_user_id')) {
+      db.exec('ALTER TABLE sends ADD COLUMN target_user_id TEXT')
+    }
+    if (!sendColumns.includes('target_user_name')) {
+      db.exec('ALTER TABLE sends ADD COLUMN target_user_name TEXT')
     }
     if (!db.prepare('PRAGMA table_info(verification_batches)').all().some(({ name }) => name === 'review_until_ms')) {
       db.exec(`ALTER TABLE verification_batches ADD COLUMN review_until_ms INTEGER;

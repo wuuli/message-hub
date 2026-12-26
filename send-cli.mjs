@@ -1,12 +1,15 @@
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
 import { InputError } from './config.mjs'
-import { isChatId, isMessageId } from './lark.mjs'
+import { isChatId, isMessageId, isOpenId } from './lark.mjs'
 import { isAutomationId } from './routes.mjs'
 
 export const sendUsage = `
-  node cli.mjs send (--reply-to 父消息编号 [--in-thread] | --chat 群编号) [--mention-bot 机器人名称或编号]... [--mention-user 成员编号]...
-    [--text 正文 | --text-file -] [--transport web|larkagentx] --request-key 唯一键
+  node cli.mjs send (--reply-to 父消息编号 [--in-thread] | --chat 群或私聊编号 | --to-user 用户编号)
+    [--mention-bot 机器人名称或编号]... [--mention-user 成员编号]...
+    [--format text|markdown] [--text 正文 | --text-file -] [--transport web|larkagentx]
+    [--interactive | --no-interactive] --request-key 唯一键
   node cli.mjs send confirm <发送编号> | send recall <发送编号>
   node cli.mjs sends [--limit 条数] | sends show <发送编号>`
 
@@ -29,7 +32,7 @@ export function parseSendArgs(argv) {
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i]
     if (flags.has(flag)) invalid()
-    if (flag === '--in-thread') {
+    if (flag === '--in-thread' || flag === '--interactive' || flag === '--no-interactive') {
       flags.set(flag, true)
       continue
     }
@@ -39,21 +42,39 @@ export function parseSendArgs(argv) {
       if (mentions.length + users.length >= 20 || value.length > 128 || !value.trim() || /[\p{Cc}\p{Cf}]/u.test(value)) invalid()
       if (flag === '--mention-user') users.push(value)
       else mentions.push(value)
-    } else if (['--reply-to', '--chat', '--request-key', '--text', '--text-file', '--transport'].includes(flag)) {
+    } else if (['--reply-to', '--chat', '--to-user', '--format', '--request-key', '--text', '--text-file', '--transport'].includes(flag)) {
       flags.set(flag, value)
     } else invalid()
   }
+  if (flags.has('--interactive') && flags.has('--no-interactive')) invalid()
   const parentId = flags.get('--reply-to') ?? null
   const chatId = flags.get('--chat') ?? null
+  const toUser = flags.get('--to-user') ?? null
+  const format = flags.get('--format') ?? 'text'
   const inThread = flags.has('--in-thread')
-  const key = flags.get('--request-key')
+  const interactive = flags.has('--interactive') ? true : flags.has('--no-interactive') ? false : null
+  const key = flags.get('--request-key') ?? null
   const stdin = flags.has('--text-file')
   const transport = flags.get('--transport') ?? null
-  if ((parentId ? !isMessageId(parentId) || chatId : !isChatId(chatId) || inThread) ||
-      !key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key) || (transport && !['web', 'larkagentx'].includes(transport)) ||
+
+  const targetCount = Number(Boolean(parentId)) + Number(Boolean(chatId)) + Number(Boolean(toUser))
+  if (targetCount !== 1) invalid()
+  if (parentId && !isMessageId(parentId)) invalid()
+  if (chatId && (!isChatId(chatId) || inThread)) invalid()
+  if (toUser && (!isOpenId(toUser) || inThread || mentions.length || users.length)) invalid()
+  if (!['text', 'markdown'].includes(format)) invalid()
+  if (key !== null) {
+    if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(key)) invalid()
+  } else if (interactive !== true) {
+    invalid()
+  }
+  if ((transport && !['web', 'larkagentx'].includes(transport)) ||
       (stdin && (flags.get('--text-file') !== '-' || flags.has('--text'))) ||
       (!stdin && !flags.has('--text') && !mentions.length && !users.length)) invalid()
-  return { command, parentId, chatId, key, inThread, mentions, users, stdin, transport, text: flags.get('--text') ?? '' }
+  return {
+    command, parentId, chatId, toUser, format, key, inThread, mentions, users, stdin, transport, interactive,
+    text: flags.get('--text') ?? ''
+  }
 }
 
 export async function readSendText(input, maxChars) {
@@ -68,6 +89,22 @@ export async function readSendText(input, maxChars) {
     return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))
   } catch {
     throw new InputError('请提供 UTF-8 正文。')
+  }
+}
+
+export async function confirmTerminal(preview, { input = process.stdin, output = process.stdout, signal } = {}) {
+  const header = preview.startsWith('撤回') ? '撤回预览' : '发送预览'
+  const action = preview.startsWith('撤回') ? '撤回' : '发送'
+  output.write(`\n---------------- ${header} ----------------\n${preview}\n------------------------------------------\n`)
+  const rl = createInterface({ input, output })
+  try {
+    const answer = await rl.question(`确认${action}？输入 y/yes 确认，其他任意键取消: `, signal ? { signal } : undefined)
+    const normalized = answer.trim().toLowerCase()
+    return normalized === 'y' || normalized === 'yes'
+  } catch {
+    return false
+  } finally {
+    rl.close()
   }
 }
 

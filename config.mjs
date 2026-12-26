@@ -66,7 +66,8 @@ function configurePlugins(plugins = []) {
           (['receive', 'send'].includes(key) && typeof value !== 'boolean'))) {
       throw new InputError('网页插件需要布尔值 enabled、options.receive 和 options.send。')
     }
-    return { name, enabled, options: { receive: false, send: false, ...options } }
+    const defaultReceive = name === 'larkagentx' && enabled
+    return { name, enabled, options: { receive: defaultReceive, send: false, ...options } }
   })
 }
 

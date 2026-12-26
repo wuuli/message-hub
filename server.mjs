@@ -84,6 +84,8 @@ const definitions = [
   ['read', '按消息编号读取正文。', { ids: { type: 'array', items: string, minItems: 1, maxItems: 50 } }, ['ids']],
   ['context', '读取群或话题最近十条消息。', { target: string }, ['target']],
   ['find-chat', '按关键词搜索可读群。', { query: string }, ['query']],
+  ['find-user', '只读按关键词或邮箱搜索用户，返回 open_id 与已有私聊编号。', { query: string, json: bool }, ['query']],
+  ['find-dm', '只读按用户 open_id 查询对应私聊会话编号与状态。', { user: string, json: bool }, ['user']],
   ['doctor', '检查本机安装、授权、投递、更新、订阅健康和轮询。', {}],
   ['status', '读取后台任务、游标和路由状态。可同时指定 target（完整消息编号）和 route 查询单条结案记录。', { target: string, route: string }],
   ['reconcile', '对一条失败消息登记证据或人工结案。verified（证据）和 closed（原因）只能提供一项。', { target: string, route: string, verified: string, closed: string }, ['target', 'route']],
@@ -97,7 +99,8 @@ const sendTool = {
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['request_key'],
     properties: {
-      request_key: { ...string, maxLength: 128 }, reply_to: string, chat: string,
+      request_key: { ...string, maxLength: 128 }, reply_to: string, chat: string, to_user: string,
+      format: { ...string, enum: ['text', 'markdown'] },
       in_thread: { type: 'boolean' }, text: { ...string, maxLength: 4000 },
       mention_bot: { type: 'array', minItems: 1, maxItems: 20, items: string },
       mention_user: { type: 'array', minItems: 1, maxItems: 20, items: string, description: '提及真人需要本人逐条确认。' },
@@ -151,7 +154,7 @@ export function toolArgs(name, args, enabled = tools) {
     Object.hasOwn(properties, key) && valid(value, properties[key]))) throw new InputError('参数与工具定义不符。')
   const argv = [name]
   if (name === 'send') {
-    for (const key of ['reply_to', 'chat', 'request_key', 'text', 'transport']) {
+    for (const key of ['reply_to', 'chat', 'to_user', 'format', 'request_key', 'text', 'transport']) {
       if (args[key] !== undefined) argv.push(`--${key.replace('_', '-')}`, args[key])
     }
     if (args.in_thread) argv.push('--in-thread')
@@ -161,7 +164,7 @@ export function toolArgs(name, args, enabled = tools) {
   }
   if (args.target !== undefined) argv.push(String(args.target))
   if (args.ids) argv.push(...args.ids)
-  for (const key of ['query', 'until', 'types', 'note', 'bot', 'route', 'verified', 'closed']) {
+  for (const key of ['query', 'user', 'until', 'types', 'note', 'bot', 'route', 'verified', 'closed']) {
     if (args[key] !== undefined) argv.push(`--${key}`, String(args[key]))
   }
   for (const key of subValueKeys) {
