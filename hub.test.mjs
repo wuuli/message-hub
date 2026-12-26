@@ -26,7 +26,9 @@ function temp(t, beforeRemove) {
 const signal = new AbortController().signal
 const botId = '00000000-0000-4000-8000-000000000001'
 const fakeLark = { async checkChat() {}, async auth() { return {} }, async readMessages(ids) { return ids },
-  async readContext(target) { return [target] }, async findChats() { return { candidates: [] } } }
+  async readContext(target) { return [target] }, async findChats() { return { candidates: [] } },
+  async findUsers() { return { users: [], hasMore: false } },
+  async findDirectChat(userId) { return { user: { openId: userId, name: 'Fixture User' }, chatId: null, exists: false, hasHistory: false, lastMessageAt: null } } }
 function fixture(root) {
   writeFileSync(join(root, 'config.local.json'), JSON.stringify({ larkCliEntry: join(root, 'missing.mjs') }))
   const orca = { identify: async () => ({ id: botId, name: 'fixture' }), checkRegistration: async () => botId }
@@ -56,6 +58,8 @@ test('MCP tools share command parsing, subscription storage and result formattin
     ['read', { ids: ['om_fixture'] }, /om_fixture/],
     ['context', { target: 'omt_fixture' }, /omt_fixture/],
     ['find-chat', { query: 'fixture' }, /未找到/],
+    ['find-user', { query: 'fixture' }, /未找到/],
+    ['find-dm', { user: 'ou_fixture' }, /尚未创建/],
     ['status', {}, /监听群聊 0/],
     ['doctor', {}, /"id": "mcp"/],
     ['reconcile', { target: 'om_unknown', route: 'default', closed: '人工核对' }, /没有这个待结案/],

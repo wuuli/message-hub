@@ -218,6 +218,46 @@ export async function executeOperation(args, { root, signal, print = console.log
     if (hasMore) print('还有其他候选，请缩小群名关键词。')
     return
   }
+  if (command === 'find-user') {
+    const config = configure(readLocalConfig(root) ?? {})
+    if (config.botSource) throw new InputError('机器人来源不支持用户搜索。')
+    const lark = larkClient(config, signal)
+    const { users, hasMore } = await lark.findUsers(args.query)
+    if (args.json) {
+      print(JSON.stringify({ users, hasMore }, null, 2))
+      return
+    }
+    const clean = (value) => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/https?:\/\/\S+/gi, '（链接已隐藏）')
+    for (const user of users) {
+      const dm = user.p2pChatId ? `已有私聊 ${user.p2pChatId}` : '暂无私聊'
+      print(`${user.openId}\t${clean(user.name) || '（无名称）'}\t${user.department ? clean(user.department) : '部门未知'}\t${user.email ? clean(user.email) : '邮箱不可见'}\t${dm}`)
+    }
+    if (!users.length) print('未找到匹配的用户，请换个关键词。')
+    if (hasMore) print('还有其他候选，请缩小关键词。')
+    return
+  }
+  if (command === 'find-dm') {
+    const config = configure(readLocalConfig(root) ?? {})
+    if (config.botSource) throw new InputError('机器人来源不支持私聊定位。')
+    const lark = larkClient(config, signal)
+    const result = await lark.findDirectChat(args.userId)
+    if (args.json) {
+      print(JSON.stringify(result, null, 2))
+      return
+    }
+    const clean = (value) => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/https?:\/\/\S+/gi, '（链接已隐藏）')
+    if (result.user) {
+      print(`用户：${clean(result.user.name) || '（无名称）'}（${result.user.openId}）${result.user.department ? `，${clean(result.user.department)}` : ''}${result.user.email ? `，${clean(result.user.email)}` : ''}`)
+    } else {
+      print(`用户：${args.userId}（未在通讯录查到详情）`)
+    }
+    if (result.exists) {
+      print(`私聊编号：${result.chatId}（${result.hasHistory ? `已有历史消息，最近 ${result.lastMessageAt ?? '时间未知'}` : '空私聊，暂无历史消息'}）`)
+    } else {
+      print(`私聊编号：尚未创建（可直接通过 send --to-user ${args.userId} 发起首次私聊）`)
+    }
+    return
+  }
   if (['wake', 'sub', 'sub-show', 'sub-update', 'sub-pause', 'sub-resume', 'unsub', 'subs', 'gc', 'inbox',
     'doc-poll', 'import-doc-subs', 'export-doc-subs'].includes(command)) {
     const config = configure(readLocalConfig(root) ?? {})

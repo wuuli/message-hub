@@ -17,8 +17,25 @@ const CHAT_SEARCH_FIELDS = `{
     chats: (if (.chats | type) == "array" then [.chats[] | {chat_id, name, member_count, user_count}] else null end)
   })
 }`
+const USER_SEARCH_FIELDS = `{
+  ok, identity, data: (.data | {
+    has_more,
+    users: (if (.users | type) == "array" then [.users[] | {
+      open_id, localized_name, name, email, enterprise_email, department,
+      p2p_chat_id, has_chatted, is_cross_tenant, is_activated, chat_recency_hint
+    }] else null end)
+  })
+}`
+const P2P_CHAT_LIST_FIELDS = `{
+  ok, identity, data: (.data | {
+    has_more,
+    chats: (if (.chats | type) == "array" then [.chats[] | {
+      chat_id, name, chat_mode, p2p_target_type, p2p_target_id
+    }] else null end)
+  })
+}`
 const MESSAGE_FIELDS = `{
-  message_id, chat_id, thread_id, root_id, parent_id, create_time, deleted,
+  message_id, chat_id, thread_id, root_id, parent_id, create_time, deleted, msg_type,
   message_position, thread_message_position,
   sender: (.sender | {id, sender_type}),
   mentions: [(.mentions // [])[] | {id}]
@@ -511,8 +528,13 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
       if (reply.ok !== true || reply.identity !== identity || (name != null && typeof name !== 'string')) {
         throw new LarkError('飞书未返回完整的群信息。', 'invalid')
       }
-      return { name: name || null, topic: mode === 'topic' || messageType === 'thread',
-        known: typeof mode === 'string' || typeof messageType === 'string' }
+      return {
+        name: name || null,
+        mode: typeof mode === 'string' ? mode : null,
+        p2p: mode === 'p2p',
+        topic: mode === 'topic' || messageType === 'thread',
+        known: typeof mode === 'string' || typeof messageType === 'string'
+      }
     },
     async readContext(target, count = 10) {
       const reply = await api('message.context', 'GET', MESSAGES_PATH, {
@@ -541,11 +563,16 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
     async latestMetadata(chatId) {
       if (!isChatId(chatId)) throw new LarkError('飞书群聊编号无效。', 'invalid')
       const reply = await api('message.latest', 'GET', MESSAGES_PATH, {
-        params: { container_id_type: 'chat', container_id: chatId, page_size: '1',
+        params: { container_id_type: 'chat', container_id: chatId, page_size: '20',
           sort_type: 'ByCreateTimeDesc', only_thread_root_messages: 'false' },
         jq: LIST_FIELDS
       })
-      return readItems(reply, identity)[0]
+      const validAnchor = (item) => /^\d{1,16}$/.test(String(item?.message_position)) && Number(item.message_position) > 0
+      const items = readItems(reply, identity).filter((item) => item && !item.deleted)
+      return items.find((item) => validAnchor(item) && item.msg_type !== 'system')
+        ?? items.find((item) => validAnchor(item))
+        ?? items.find((item) => item.msg_type !== 'system')
+        ?? items[0]
     },
     chatBots: (chatId) => chatMembers(chatId, 'bot'),
     chatUsers: (chatId) => chatMembers(chatId, 'user'),
@@ -586,6 +613,140 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
         candidates.push({ id: chat.chat_id, name: chat.name, members })
       }
       return { candidates, hasMore: hasMore === true }
+    },
+    async findUsers(query, requestSignal) {
+      const normalizeUser = (user) => {
+        if (!isOpenId(user?.open_id)) return null
+        const displayName = typeof user.localized_name === 'string' && user.localized_name.trim()
+          ? user.localized_name.trim()
+          : (typeof user.name === 'string' ? user.name.trim() : '')
+        const email = typeof user.email === 'string' && user.email.trim()
+          ? user.email.trim()
+          : (typeof user.enterprise_email === 'string' && user.enterprise_email.trim() ? user.enterprise_email.trim() : null)
+        return {
+          openId: user.open_id,
+          name: displayName,
+          email,
+          department: typeof user.department === 'string' && user.department.trim() ? user.department.trim() : null,
+          p2pChatId: isChatId(user.p2p_chat_id) ? user.p2p_chat_id : null,
+          hasChatted: user.has_chatted === true,
+          isCrossTenant: user.is_cross_tenant === true,
+          isActivated: user.is_activated !== false,
+          chatRecencyHint: typeof user.chat_recency_hint === 'string' && user.chat_recency_hint ? user.chat_recency_hint : null
+        }
+      }
+      let reply
+      try {
+        reply = await command('user.search', [
+          'contact', '+search-user', '--as', 'user', `--query=${query}`, '--page-size', '20', '--jq', USER_SEARCH_FIELDS
+        ], requestSignal)
+      } catch (error) {
+        if (error.kind === 'permissions') {
+          throw new LarkError('搜索用户需要飞书通讯录只读权限，请使用 lark-cli auth login 补授权。', 'permissions')
+        }
+        throw error
+      }
+      const { users: rawUsers, has_more: hasMore } = reply.data ?? {}
+      if (reply.ok !== true || reply.identity !== 'user' || (rawUsers !== null && !Array.isArray(rawUsers))) {
+        throw new LarkError('飞书未返回完整的用户搜索结果，请检查关键词后重试。', 'invalid')
+      }
+      const users = (rawUsers ?? []).map(normalizeUser).filter(Boolean)
+      return { users, hasMore: hasMore === true }
+    },
+    async getUser(userId, requestSignal) {
+      if (!isOpenId(userId)) throw new LarkError('飞书用户编号无效。', 'invalid')
+      let reply
+      try {
+        reply = await command('user.get', [
+          'contact', '+search-user', '--as', 'user', '--user-ids', userId, '--jq', USER_SEARCH_FIELDS
+        ], requestSignal)
+      } catch (error) {
+        if (error.kind === 'permissions') {
+          throw new LarkError('查询用户信息需要飞书通讯录只读权限，请使用 lark-cli auth login 补授权。', 'permissions')
+        }
+        throw error
+      }
+      const { users: rawUsers } = reply.data ?? {}
+      if (reply.ok !== true || reply.identity !== 'user' || (rawUsers !== null && !Array.isArray(rawUsers))) {
+        throw new LarkError('飞书未返回有效的用户信息。', 'invalid')
+      }
+      const match = (rawUsers ?? []).find((user) => user?.open_id === userId)
+      if (!match) return null
+      const displayName = typeof match.localized_name === 'string' && match.localized_name.trim()
+        ? match.localized_name.trim()
+        : (typeof match.name === 'string' ? match.name.trim() : '')
+      const email = typeof match.email === 'string' && match.email.trim()
+        ? match.email.trim()
+        : (typeof match.enterprise_email === 'string' && match.enterprise_email.trim() ? match.enterprise_email.trim() : null)
+      return {
+        openId: match.open_id,
+        name: displayName,
+        email,
+        department: typeof match.department === 'string' && match.department.trim() ? match.department.trim() : null,
+        p2pChatId: isChatId(match.p2p_chat_id) ? match.p2p_chat_id : null,
+        hasChatted: match.has_chatted === true,
+        isCrossTenant: match.is_cross_tenant === true,
+        isActivated: match.is_activated !== false,
+        chatRecencyHint: typeof match.chat_recency_hint === 'string' && match.chat_recency_hint ? match.chat_recency_hint : null
+      }
+    },
+    async listP2PChats(requestSignal) {
+      let reply
+      try {
+        reply = await command('chat.list_p2p', [
+          'im', '+chat-list', '--as', 'user', '--types', 'p2p', '--sort', 'active_time',
+          '--page-size', '100', '--page-all', '--page-limit', '5', '--jq', P2P_CHAT_LIST_FIELDS
+        ], requestSignal)
+      } catch (error) {
+        if (error.kind === 'permissions') {
+          throw new LarkError('查询私聊列表需要飞书只读权限 im:chat:read。', 'permissions')
+        }
+        throw error
+      }
+      const { chats: rawChats, has_more: hasMore } = reply.data ?? {}
+      if (reply.ok !== true || reply.identity !== 'user' || (rawChats !== null && !Array.isArray(rawChats))) {
+        throw new LarkError('飞书未返回有效的私聊列表。', 'invalid')
+      }
+      const chats = (rawChats ?? [])
+        .filter((chat) => isChatId(chat?.chat_id))
+        .map((chat) => ({
+          chatId: chat.chat_id,
+          name: typeof chat.name === 'string' ? chat.name : '',
+          targetType: typeof chat.p2p_target_type === 'string' ? chat.p2p_target_type : null,
+          targetId: isOpenId(chat.p2p_target_id) ? chat.p2p_target_id : null
+        }))
+      return { chats, hasMore: hasMore === true }
+    },
+    async findDirectChat(userId, requestSignal) {
+      if (!isOpenId(userId)) throw new LarkError('飞书用户编号无效。', 'invalid')
+      const user = await this.getUser(userId, requestSignal)
+      let chatId = user?.p2pChatId ?? null
+      if (!chatId) {
+        try {
+          const { chats } = await this.listP2PChats(requestSignal)
+          const match = chats.find((chat) => chat.targetId === userId)
+          if (match) chatId = match.chatId
+        } catch (error) {
+          signal.throwIfAborted()
+          if (!user || !(error instanceof LarkError) || error.kind === 'auth') throw error
+        }
+      }
+      let hasHistory = false
+      let lastMessageAt = null
+      if (chatId) {
+        try {
+          const latest = await this.latestMetadata(chatId)
+          if (latest) {
+            hasHistory = true
+            const ts = Number(latest.create_time)
+            if (Number.isSafeInteger(ts) && ts > 0) lastMessageAt = new Date(ts).toISOString()
+          }
+        } catch (error) {
+          signal.throwIfAborted()
+          if (error instanceof LarkError && error.kind === 'auth') throw error
+        }
+      }
+      return { user, chatId, exists: Boolean(chatId), hasHistory, lastMessageAt }
     },
     async search(type, { start, end, pageToken, pageLimit = 1, onRequest }) {
       const chatType = type === 'mentioned' ? 'group' : 'p2p'

@@ -98,7 +98,7 @@ export function createChecker({
   lark, source: suppliedSource, state, post, signal, log, since = null, pageLimit = 1,
   watchLogin = false, now = Date.now, pause = sleep, watchChats = [], topicLimit = DEFAULT_TOPIC_LIMIT,
   routes = post ? [{ name: 'default', post }] : [], batch = DEFAULT_BATCH, backgroundDelivery = false,
-  postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory, onMention, onDeliveryReady, onVerifyReady,
+  postTimeoutMs = DEFAULT_POST_TIMEOUT_MS, readHistory, onMention, onChatActivity, onDeliveryReady, onVerifyReady,
   wakeSettleMs = WAKE_SETTLE_MS, wakeCooldownMs = WAKE_EXPEDITE_COOLDOWN_MS
 }) {
   const enabled = routes.length > 0
@@ -110,6 +110,14 @@ export function createChecker({
   function admit(events, time, checkpoints = [], subscriptionCheckpoints = []) {
     const { unmatched, admitted, mentions } = state.admit(events, time, checkpoints, matchNames, now(), subscriptionCheckpoints)
     if (onMention) for (const event of mentions) onMention(event.chat_id, event.time)
+    if (onChatActivity) {
+      const chats = new Set()
+      for (const item of events) {
+        const chatId = item?.chat_id ?? item?.conversation?.chatId
+        if (chatId) chats.add(chatId)
+      }
+      for (const chatId of chats) onChatActivity(chatId)
+    }
     for (const { type, message_id } of unmatched) log(`${type} ${message_id} 没有匹配的路由。`)
     return admitted
   }

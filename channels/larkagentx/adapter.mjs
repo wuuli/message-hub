@@ -1,8 +1,12 @@
 import { spawn } from 'node:child_process'
-import { isAbsolute } from 'node:path'
-import { isMessageId } from '../../lark.mjs'
+import { isAbsolute, join } from 'node:path'
+import { isChatId, isMessageId } from '../../lark.mjs'
+import { openState } from '../../state.mjs'
+import { channelStore } from '../../channels.mjs'
+import { channelHealth } from './receive.mjs'
 
 const MAX_REPLY_BYTES = 1_048_576
+const MAX_EVENT_LINE_BYTES = 64 * 1024
 const DEFAULT_TIMEOUT_MS = 20_000
 
 export class LarkAgentXError extends Error {
@@ -23,9 +27,20 @@ function bridgeConfig(options = {}) {
 }
 
 function safeError(reply) {
-  const kind = ['auth', 'network', 'rate', 'breaker', 'mapping', 'rejected', 'protocol', 'identity']
+  const kind = ['auth', 'network', 'rate', 'breaker', 'mapping', 'rejected', 'protocol', 'identity', 'unknown']
     .includes(reply?.reason) ? reply.reason : 'protocol'
   return new LarkAgentXError(kind, `LarkAgentX bridge ${kind}`)
+}
+
+function bridgeEnv(home) {
+  return {
+    ...process.env,
+    LARKX_HOME: home,
+    LARKX_NO_DOTENV: '1',
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8'
+  }
 }
 
 export function createBridge(options, { signal, spawnProcess = spawn } = {}) {
@@ -35,8 +50,7 @@ export function createBridge(options, { signal, spawnProcess = spawn } = {}) {
     requestSignal?.throwIfAborted()
     return await new Promise((resolve, reject) => {
       const child = spawnProcess(config.python, [config.bridge], {
-        env: { ...process.env, LARKX_HOME: config.home, LARKX_NO_DOTENV: '1', PYTHONUNBUFFERED: '1',
-          PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        env: bridgeEnv(config.home),
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
       })
       let settled = false
@@ -91,6 +105,116 @@ export function createBridge(options, { signal, spawnProcess = spawn } = {}) {
   return { request, config }
 }
 
+export function createReceiveStream(options, { signal, spawnProcess = spawn } = {}) {
+  const config = bridgeConfig(options)
+
+  async function listen({ onConnected, onEvent, onHeartbeat, signal: runSignal = signal } = {}) {
+    runSignal?.throwIfAborted()
+    return await new Promise((resolve, reject) => {
+      const child = spawnProcess(config.python, [config.bridge], {
+        env: bridgeEnv(config.home),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      })
+      let settled = false
+      let remainder = Buffer.alloc(0)
+      const stop = () => {
+        try { child.kill() } catch {}
+      }
+      const finish = (error) => {
+        if (settled) return
+        settled = true
+        runSignal?.removeEventListener('abort', abort)
+        if (error) reject(error)
+        else resolve()
+      }
+      const abort = () => {
+        stop()
+        finish(null)
+      }
+      const fail = (error) => {
+        stop()
+        finish(error)
+      }
+      const handleLine = (line) => {
+        const trimmed = line.trim()
+        if (!trimmed) return
+        let message
+        try {
+          message = JSON.parse(trimmed)
+        } catch {
+          fail(new LarkAgentXError('protocol', 'LarkAgentX listen 返回无效 JSON。'))
+          return
+        }
+        if (!message || typeof message !== 'object') {
+          fail(new LarkAgentXError('protocol', 'LarkAgentX listen 事件格式无效。'))
+          return
+        }
+        if (message.ok === false || message.event === 'error') {
+          fail(safeError(message))
+          return
+        }
+        if (message.event === 'connected') {
+          onConnected?.({
+            userId: message.user_id != null ? String(message.user_id) : '',
+            region: typeof message.region === 'string' ? message.region : ''
+          })
+          return
+        }
+        if (message.event === 'heartbeat') {
+          onHeartbeat?.()
+          return
+        }
+        if (message.event === 'message') {
+          onEvent?.({
+            chat_id: message.chat_id != null ? String(message.chat_id) : '',
+            chat_type: message.chat_type,
+            from_id: message.from_id != null ? String(message.from_id) : '',
+            at_me: message.at_me === true,
+            create_time: message.create_time,
+            msg_id: message.msg_id != null ? String(message.msg_id) : ''
+          })
+        }
+      }
+
+      runSignal?.addEventListener('abort', abort, { once: true })
+      child.on('error', () => fail(new LarkAgentXError('setup', '无法启动 LarkAgentX listen 进程。')))
+      child.stdout.on('data', (chunk) => {
+        if (settled) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        const combined = remainder.length ? Buffer.concat([remainder, buf]) : buf
+        let start = 0
+        for (let end; (end = combined.indexOf(10, start)) >= 0; start = end + 1) {
+          if (end - start > MAX_EVENT_LINE_BYTES) {
+            fail(new LarkAgentXError('protocol', 'LarkAgentX listen 单行事件过大。'))
+            return
+          }
+          handleLine(combined.toString('utf8', start, end))
+          if (settled) return
+        }
+        remainder = combined.subarray(start)
+        if (remainder.length > MAX_EVENT_LINE_BYTES) {
+          fail(new LarkAgentXError('protocol', 'LarkAgentX listen 单行事件过大。'))
+        }
+      })
+      child.stderr.on('data', () => {})
+      child.on('close', () => {
+        if (settled) return
+        if (remainder.length) {
+          handleLine(remainder.toString('utf8'))
+          remainder = Buffer.alloc(0)
+          if (settled) return
+        }
+        if (runSignal?.aborted) finish(null)
+        else finish(new LarkAgentXError('network', 'LarkAgentX listen 连接已断开。'))
+      })
+      child.stdin.end(JSON.stringify({ op: 'listen' }) + '\n')
+    })
+  }
+
+  return { listen, config }
+}
+
 function validPosition(message) {
   const position = Number(message?.message_position)
   const time = Number(message?.create_time)
@@ -115,7 +239,47 @@ function officialEvidence(messages, member, { allowNameMention = true } = {}) {
   return undefined
 }
 
+async function safeCall(obj, method, ...args) {
+  if (typeof obj?.[method] !== 'function') return null
+  try {
+    return await obj[method](...args)
+  } catch {
+    return null
+  }
+}
+
 export async function requestTarget(row, lark) {
+  if (row.chat_type === 'p2p') {
+    const userProfile = row.target_user_id ? await safeCall(lark, 'getUser', row.target_user_id) : null
+    const chatId = isChatId(row.chat_id) ? row.chat_id : (isChatId(userProfile?.p2pChatId) ? userProfile.p2pChatId : null)
+    const chat = chatId ? await safeCall(lark, 'chatInfo', chatId) : null
+    const latestRaw = chatId ? await safeCall(lark, 'latestMetadata', chatId) : null
+    const latest = validPosition(latestRaw) ?? null
+    const parent = row.parent_id ? await lark.messageMetadata(row.parent_id) : undefined
+    return {
+      kind: 'p2p',
+      chat: {
+        open_id: chatId,
+        name: chat?.name ?? row.target_user_name ?? userProfile?.name ?? '',
+        latest
+      },
+      user: {
+        open_id: row.target_user_id ?? userProfile?.openId ?? null,
+        name: row.target_user_name ?? userProfile?.name ?? '',
+        email: userProfile?.email ?? null,
+        department: userProfile?.department ?? null
+      },
+      parent: parent ? {
+        open_id: row.parent_id,
+        position: Number(parent.message_position),
+        time: Number(parent.create_time),
+        root_id: parent.root_id ?? '',
+        thread_id: parent.thread_id ?? ''
+      } : null,
+      mentions: []
+    }
+  }
+
   const chat = await lark.chatInfo(row.chat_id)
   const latest = await lark.latestMetadata(row.chat_id)
   const parent = row.parent_id ? await lark.messageMetadata(row.parent_id) : undefined
@@ -129,6 +293,7 @@ export async function requestTarget(row, lark) {
     ...(threadMessages ?? [])
   ].filter((message) => !message?.chat_id || message.chat_id === row.chat_id)
   return {
+    kind: 'group',
     chat: {
       open_id: row.chat_id,
       name: chat.name,
@@ -161,12 +326,44 @@ export async function requestTarget(row, lark) {
   }
 }
 
+function extractPostText(parsed) {
+  const root = parsed?.zh_cn ?? parsed?.en_us ?? parsed
+  if (!root || typeof root !== 'object') return null
+  const lines = []
+  if (typeof root.title === 'string' && root.title) lines.push(root.title)
+  if (!Array.isArray(root.content)) return lines.length ? lines.join('\n') : null
+  for (const paragraph of root.content) {
+    if (!Array.isArray(paragraph)) continue
+    const pieces = []
+    for (const node of paragraph) {
+      if (!node || typeof node !== 'object') continue
+      if (typeof node.text === 'string') pieces.push(node.text)
+      else if (typeof node.user_name === 'string') pieces.push(`@${node.user_name}`)
+    }
+    lines.push(pieces.join(''))
+  }
+  return lines.join('\n')
+}
+
+function normalizeMarkdownText(value) {
+  return String(value ?? '')
+    .replace(/```[^\n]*\n([\s\S]*?)```/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+)/gm, '')
+    .replace(/(\*\*|__|~~|\*|_)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 function messageText(message) {
   const raw = message?.body?.content ?? message?.content
   if (typeof raw !== 'string') return null
   try {
     const parsed = JSON.parse(raw)
-    return typeof parsed?.text === 'string' ? parsed.text : raw
+    if (typeof parsed?.text === 'string') return parsed.text
+    const post = extractPostText(parsed)
+    return post !== null ? post : raw
   } catch {
     return raw
   }
@@ -196,18 +393,30 @@ function bodyMatches(message, row) {
   if (Array.isArray(message.mentions) && (bots.length || users.length) && !mentionsMatch(message, bots, users)) {
     return false
   }
-  return text.includes(row.text)
+  if (text.includes(row.text)) return true
+  if (row.format === 'markdown') {
+    const expected = normalizeMarkdownText(row.text)
+    const actual = normalizeMarkdownText(text)
+    return Boolean(expected) && actual.includes(expected)
+  }
+  return false
 }
 
 async function backfill(lark, row, sentAt) {
-  const items = await lark.readContext(row.thread_id ?? row.chat_id, 50)
+  let chatId = isChatId(row.chat_id) ? row.chat_id : null
+  if (!chatId && row.chat_type === 'p2p' && row.target_user_id) {
+    const dm = await safeCall(lark, 'findDirectChat', row.target_user_id)
+    if (isChatId(dm?.chatId)) chatId = dm.chatId
+  }
+  if (!chatId) return { messageId: null, chatId: null }
+  const items = await lark.readContext(row.thread_id ?? chatId, 50)
   const matches = items.filter((message) => isMessageId(message?.message_id) && !message.deleted &&
-    message.chat_id === row.chat_id && message.sender?.id === row.owner_id &&
+    message.chat_id === chatId && message.sender?.id === row.owner_id &&
     (!row.parent_id || message.parent_id === row.parent_id) &&
     (!row.thread_id || message.thread_id === row.thread_id) &&
     Number(message.create_time) >= sentAt - 5000 && Number(message.create_time) <= sentAt + 120_000 &&
     bodyMatches(message, row))
-  return matches.length === 1 ? matches[0].message_id : null
+  return { messageId: matches.length === 1 ? matches[0].message_id : null, chatId }
 }
 
 const SAFE_FAILURE_REASONS = new Set(['auth', 'rate', 'breaker', 'mapping', 'rejected', 'identity'])
@@ -225,9 +434,15 @@ export function createTransport({ options, lark, signal, now = Date.now, spawnPr
     const sentAt = now()
     let result
     try {
-      result = await bridge.request('send', { row: {
-        cid: row.cid, text: row.text, in_thread: row.in_thread, target
-      } })
+      result = await bridge.request('send', {
+        row: {
+          cid: row.cid,
+          text: row.text,
+          format: row.format ?? 'text',
+          in_thread: row.in_thread,
+          target
+        }
+      })
     } catch (error) {
       if (error instanceof LarkAgentXError) {
         if (SAFE_FAILURE_REASONS.has(error.kind)) return { status: 'failed', reason: error.kind }
@@ -235,11 +450,16 @@ export function createTransport({ options, lark, signal, now = Date.now, spawnPr
       }
       return { status: 'unknown' }
     }
-    const messageId = await backfill(lark, row, sentAt).catch(() => null)
+    const filled = await backfill(lark, row, sentAt).catch(() => ({ messageId: null, chatId: null }))
     if (!result?.internal_id || !/^[1-9]\d*$/.test(String(result.internal_id))) {
       return { status: 'unknown' }
     }
-    return { status: 'sent', internalId: String(result.internal_id), messageId }
+    return {
+      status: 'sent',
+      internalId: String(result.internal_id),
+      messageId: filled.messageId,
+      ...(!isChatId(row.chat_id) && isChatId(filled.chatId) ? { chatId: filled.chatId } : {})
+    }
   }
   async function recall(row) {
     if (!/^[1-9]\d*$/.test(String(row.internal_id ?? ''))) return { status: 'failed' }
@@ -256,17 +476,30 @@ export function createTransport({ options, lark, signal, now = Date.now, spawnPr
   return { send, recall }
 }
 
-export function createDoctor({ options, signal, spawnProcess }) {
+export function createDoctor({ root, options, signal, now = Date.now, spawnProcess }) {
   return async () => {
+    const checks = []
     try {
       const bridge = createBridge(options, { signal, spawnProcess })
       const result = await bridge.request('status')
       const ready = result?.ready === true
-      return [{ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: ready,
-        severity: 'warning', next: ready ? '本机 Python 桥接和登录凭据已就绪。' : '本机 Python 桥接可调用，但登录凭据未就绪，请检查隔离 home。' }]
+      checks.push({ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: ready,
+        severity: 'warning', next: ready ? '本机 Python 桥接和登录凭据已就绪。' : '本机 Python 桥接可调用，但登录凭据未就绪，请检查隔离 home。' })
     } catch {
-      return [{ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: false,
-        severity: 'warning', next: '请检查 Python、bridge 脚本和隔离 home。' }]
+      checks.push({ id: 'larkagentx_bridge', item: 'LarkAgentX 桥接', ok: false,
+        severity: 'warning', next: '请检查 Python、bridge 脚本和隔离 home。' })
     }
+    let state = null
+    try {
+      state = root ? openState(join(root, '.bridge'), false, false) : null
+      const store = state ? channelStore(state, 'larkagentx', 'receive') : null
+      checks.push(channelHealth(store, now(), Boolean(options?.receive)))
+    } catch {
+      checks.push({ id: 'larkagentx_channel', item: 'LarkAgentX 入站接收', ok: false,
+        severity: 'warning', next: '无法读取本地 LarkAgentX 入站接收状态。' })
+    } finally {
+      state?.close()
+    }
+    return checks
   }
 }

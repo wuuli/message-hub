@@ -12,6 +12,9 @@ import { executeOperation } from './operations.mjs'
 import { readArgs } from './runtime.mjs'
 import { availableTools, callTool } from './server.mjs'
 import { openState } from './state.mjs'
+import { hasPlainTextMention } from './send.mjs'
+import { confirmTerminal } from './send-cli.mjs'
+import { PassThrough } from 'node:stream'
 
 const signal = new AbortController().signal
 const alpha = { id: '00000000-0000-4000-8000-000000000001', name: 'alpha' }
@@ -343,4 +346,332 @@ test('audit rows record the configured transport name instead of hardcoding web'
   assert.equal(inferred.status, 'sent')
   assert.equal(inferred.transport, 'larkagentx')
   await assert.rejects(f.run(reply('lx-mismatch')), /传输/)
+})
+
+test('find-user and find-dm expose read-only CLI and MCP results in text and JSON', async (t) => {
+  const f = fixture(t)
+  f.lark.findUsers = async (query) => ({
+    users: [{
+      openId: 'ou_alice', name: 'Alice Zhang', email: 'alice@example.com',
+      department: 'Platform', p2pChatId: 'oc_dmalice', hasChatted: true,
+      isCrossTenant: false, isActivated: true, chatRecencyHint: 'recent'
+    }],
+    hasMore: query === 'more'
+  })
+  f.lark.findDirectChat = async (userId) => ({
+    user: { openId: userId, name: 'Alice Zhang', email: 'alice@example.com', department: 'Platform' },
+    chatId: userId === 'ou_alice' ? 'oc_dmalice' : null,
+    exists: userId === 'ou_alice',
+    hasHistory: userId === 'ou_alice',
+    lastMessageAt: userId === 'ou_alice' ? '2026-01-01T00:00:00.000Z' : null
+  })
+
+  const lines = []
+  await executeOperation(readArgs(['find-user', '--query', 'Alice']), { ...f.options, print: (l) => lines.push(l) })
+  assert.match(lines.join('\n'), /ou_alice\tAlice Zhang\tPlatform\talice@example\.com\t已有私聊 oc_dmalice/)
+
+  const jsonLines = []
+  await executeOperation(readArgs(['find-user', '--query', 'Alice', '--json']), { ...f.options, print: (l) => jsonLines.push(l) })
+  assert.equal(JSON.parse(jsonLines.join('\n')).users[0].p2pChatId, 'oc_dmalice')
+
+  const dmText = []
+  await executeOperation(readArgs(['find-dm', '--user', 'ou_alice']), { ...f.options, print: (l) => dmText.push(l) })
+  assert.match(dmText.join('\n'), /oc_dmalice.*已有历史消息/)
+
+  const dmJson = await callTool('find-dm', { user: 'ou_bob', json: true }, f.options)
+  assert.equal(dmJson.isError, false)
+  assert.equal(JSON.parse(dmJson.content[0].text).exists, false)
+
+  // createLark unit check for findUsers / findDirectChat
+  const calls = []
+  const lark = createLark({
+    signal, profile: 'fixture',
+    invoke: async (_entry, args) => {
+      calls.push(args)
+      if (args.includes('+search-user') && args.includes('--query=alice')) {
+        return { code: 0, stdout: Buffer.from(JSON.stringify({
+          ok: true, identity: 'user',
+          data: { has_more: false, users: [{ open_id: 'ou_alice', localized_name: 'Alice', email: 'alice@example.com', p2p_chat_id: 'oc_dmalice' }] }
+        })) }
+      }
+      if (args.includes('+search-user') && args.includes('--user-ids')) {
+        return { code: 0, stdout: Buffer.from(JSON.stringify({
+          ok: true, identity: 'user',
+          data: { has_more: false, users: [{ open_id: 'ou_bob', localized_name: 'Bob', p2p_chat_id: '' }] }
+        })) }
+      }
+      if (args.includes('+chat-list')) {
+        return { code: 0, stdout: Buffer.from(JSON.stringify({
+          ok: true, identity: 'user',
+          data: { has_more: false, chats: [{ chat_id: 'oc_dmbob', name: 'Bob', chat_mode: 'p2p', p2p_target_type: 'user', p2p_target_id: 'ou_bob' }] }
+        })) }
+      }
+      return { code: 0, stdout: Buffer.from(JSON.stringify({ ok: true, identity: 'user', data: { items: [] } })) }
+    }
+  })
+  const found = await lark.findUsers('alice')
+  assert.equal(found.users[0].openId, 'ou_alice')
+  assert.equal(found.users[0].p2pChatId, 'oc_dmalice')
+  const dm = await lark.findDirectChat('ou_bob')
+  assert.equal(dm.chatId, 'oc_dmbob')
+  assert.equal(dm.exists, true)
+  assert.equal(dm.hasHistory, false)
+})
+
+test('DM send (--to-user and P2P --chat), --format markdown, SQLite migration, and bot P2P boundary', async (t) => {
+  const f = fixture(t)
+  f.lark.findDirectChat = async (userId) => ({
+    user: { openId: userId, name: userId === 'ou_alice' ? 'Alice' : 'Bob' },
+    chatId: userId === 'ou_alice' ? '' : 'oc_dmbob',
+    exists: userId !== 'ou_alice',
+    hasHistory: false
+  })
+  f.lark.chatInfo = async (chatId) => ({
+    name: chatId === 'oc_dmbob' ? 'Bob' : 'Group',
+    mode: chatId === 'oc_dmbob' ? 'p2p' : 'group',
+    p2p: chatId === 'oc_dmbob'
+  })
+  f.lark.listP2PChats = async () => ({
+    chats: [{ chatId: 'oc_dmbob', name: 'Bob', targetType: 'user', targetId: 'ou_bob' }],
+    hasMore: false
+  })
+
+  // CLI argument validation: mutual exclusion & strict format enum
+  assert.throws(() => readArgs(['send', '--to-user', 'ou_alice', '--chat', 'oc_first', '--text', 'hi', '--request-key', 'bad1']), InputError)
+  assert.throws(() => readArgs(['send', '--to-user', 'ou_alice', '--reply-to', 'om_first', '--text', 'hi', '--request-key', 'bad2']), InputError)
+  assert.throws(() => readArgs(['send', '--to-user', 'ou_alice', '--mention-bot', 'helper', '--text', 'hi', '--request-key', 'bad3']), InputError)
+  assert.throws(() => readArgs(['send', '--chat', 'oc_first', '--format', 'html', '--text', 'hi', '--request-key', 'bad4']), InputError)
+  assert.throws(() => readArgs(['send', '--text', 'hi', '--request-key', 'bad5']), InputError)
+
+  // Point 6 unchanged: allowlisted bot CANNOT auto-send P2P (--to-user or P2P --chat)
+  await assert.rejects(f.run(['send', '--to-user', 'ou_alice', '--text', 'hi', '--request-key', 'bot-dm']), /不支持 bot 自动发送私聊/)
+  await assert.rejects(f.run(['send', '--chat', 'oc_dmbob', '--text', 'hi', '--request-key', 'bot-dm-chat']), /不支持 bot 自动发送私聊/)
+
+  // Allowlisted bot CAN send Markdown to its allowlisted group via CLI and MCP
+  f.as(beta)
+  const mdGroup = await f.run(['send', '--chat', 'oc_second', '--format', 'markdown', '--text', '**hello**', '--request-key', 'md-group'])
+  assert.equal(mdGroup.status, 'sent')
+  assert.equal(mdGroup.format, 'markdown')
+  assert.equal(f.sent[0].format, 'markdown')
+
+  // MCP send supports format=markdown
+  f.config.send.bots[1].perHour = 5
+  f.save()
+  f.advance(5000)
+  const mcpMd = await callTool('send', { chat: 'oc_second', format: 'markdown', text: '# Heading', request_key: 'mcp-md' }, f.options)
+  assert.equal(mcpMd.isError, false)
+  assert.equal(JSON.parse(mcpMd.content[0].text).format, 'markdown')
+
+  // Owner sends first-time DM via --to-user with markdown -> pending_confirm -> confirm -> sent & backfills chat_id
+  f.as(null)
+  f.advance(60_000)
+  const dmPending = await f.run(['send', '--to-user', 'ou_alice', '--format', 'markdown', '--text', '**hi alice**', '--request-key', 'dm-alice'])
+  assert.equal(dmPending.status, 'pending_confirm')
+  assert.equal(dmPending.chat_type, 'p2p')
+  assert.equal(dmPending.target_user_id, 'ou_alice')
+  assert.equal(dmPending.target_user_name, 'Alice')
+  assert.equal(dmPending.format, 'markdown')
+  assert.equal(dmPending.chat_id, '')
+
+  f.client.send = async (row) => {
+    f.sent.push(row)
+    return { status: 'sent', internalId: '99', messageId: 'om_dm1', chatId: 'oc_dmalicecreated' }
+  }
+  const dmSent = await f.run(['send', 'confirm', dmPending.send_id])
+  assert.equal(dmSent.status, 'sent')
+  assert.equal(dmSent.chat_id, 'oc_dmalicecreated')
+  assert.match(f.prompts.at(-1), /私聊（P2P）.*Alice（ou_alice）.*Markdown/s)
+
+  // Second brand-new DM to a DIFFERENT user does NOT collide on empty chat_id duplicate check
+  f.lark.findDirectChat = async (userId) => ({ user: { openId: userId, name: 'Charlie' }, chatId: '', exists: false, hasHistory: false })
+  f.advance(5000)
+  const dmOther = await f.run(['send', '--to-user', 'ou_charlie', '--format', 'markdown', '--text', '**hi alice**', '--request-key', 'dm-charlie'])
+  const dmOtherSent = await f.run(['send', 'confirm', dmOther.send_id])
+  assert.equal(dmOtherSent.status, 'sent')
+
+  // N1 regression: if first DM backfill missed chat_id (left '') and second DM discovers chat_id,
+  // duplicate check and perChatPerHour STILL match the same recipient via target_user_id.
+  f.client.send = async (row) => {
+    f.sent.push(row)
+    return { status: 'sent', internalId: '101', messageId: null }
+  }
+  f.lark.findDirectChat = async (userId) => ({ user: { openId: userId, name: 'Dana' }, chatId: '', exists: false, hasHistory: false })
+  f.advance(60_000)
+  const dmFirstNoBackfill = await f.run(['send', '--to-user', 'ou_dana', '--text', 'first dm body', '--request-key', 'dm-dana-1'])
+  const dmFirstSent = await f.run(['send', 'confirm', dmFirstNoBackfill.send_id])
+  assert.equal(dmFirstSent.status, 'sent')
+  assert.equal(dmFirstSent.chat_id, '')
+
+  f.lark.findDirectChat = async (userId) => ({ user: { openId: userId, name: 'Dana' }, chatId: 'oc_dmdana', exists: true, hasHistory: true })
+  f.advance(5000)
+  const dmSecondDiscovered = await f.run(['send', '--to-user', 'ou_dana', '--text', 'first dm body', '--request-key', 'dm-dana-2'])
+  const dmSecondResult = await f.run(['send', 'confirm', dmSecondDiscovered.send_id])
+  assert.equal(dmSecondResult.status, 'failed')
+  assert.equal(dmSecondResult.reason, 'duplicate')
+
+  // sends list exposes format and target_user_id/name
+  const list = await f.run(['sends', '--limit', '5'])
+  assert.equal(list[0].chat_type, 'p2p')
+  assert.equal(list[0].target_user_id, 'ou_dana')
+  assert.equal(list[0].format, 'text')
+
+  // Forward-compatible SQLite migration: drop new columns and reopen state -> defaults preserved
+  const db = new DatabaseSync(join(f.root, '.bridge', 'state.sqlite'))
+  try {
+    for (const col of ['format', 'chat_type', 'target_user_id', 'target_user_name']) {
+      db.exec(`ALTER TABLE sends DROP COLUMN ${col}`)
+    }
+  } finally { db.close() }
+  const migrated = await f.run(['sends', 'show', mdGroup.send_id])
+  assert.equal(migrated.format, 'text')
+  assert.equal(migrated.chat_type, 'group')
+  assert.equal(migrated.target_user_id, null)
+})
+
+test('email addresses and inline/fenced code @ markers do not falsely trigger owner confirmation', async (t) => {
+  // Pure unit checks for hasPlainTextMention (valid code & emails -> false)
+  assert.equal(hasPlainTextMention('请联系 alice@example.com 或 dev.ops+1@sub.corp.cn'), false)
+  assert.equal(hasPlainTextMention('安装包 `@wuuli/message-hub` 已更新'), false)
+  assert.equal(hasPlainTextMention('run ``a`@张三`b`` now'), false)
+  assert.equal(hasPlainTextMention('示例：\n```ts\n@Injectable()\nconst mail = "a@b"\n```'), false)
+  assert.equal(hasPlainTextMention('示例：\n  ```py\n@dataclass\nclass A: pass\n  ```'), false)
+  assert.equal(hasPlainTextMention('```\n```'), false)
+  assert.equal(hasPlainTextMention('~~~py\nprint("hello")\n~~~'), false)
+
+  // Real mentions & B1 adversarial cases -> true
+  assert.equal(hasPlainTextMention('请 @member 帮忙看下'), true)
+  assert.equal(hasPlainTextMention('请 ＠张三 看下'), true)
+  assert.equal(hasPlainTextMention('发给 alice@example.com 并请 @bob 复核'), true)
+  assert.equal(hasPlainTextMention('未闭合 ```js\n@bob'), true)
+  assert.equal(hasPlainTextMention('发给 @alice@example.com'), true)
+  assert.equal(hasPlainTextMention('`~`\n@张三 请看下\n`~`'), true)
+  assert.equal(hasPlainTextMention('```\n@张三 请看下\nfoo```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n````\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\n@张三 请看下\n````'), true)
+  assert.equal(hasPlainTextMention('```@张三\n```'), true)
+  assert.equal(hasPlainTextMention('```\n```\n@张三'), true)
+
+  // R2-B1 adversarial cases: fence parity inversions & CommonMark/renderer differentials -> fail-closed (true)
+  assert.equal(hasPlainTextMention(' ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('  ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('   ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention(' ~~~\nhello\n~~~\n@张三 请看下\n~~~'), true)
+  assert.equal(hasPlainTextMention('  ~~~\nhello\n~~~\n@张三 请看下\n~~~'), true)
+  assert.equal(hasPlainTextMention('示例：\n~~~py\n@dataclass\nclass A: pass\n~~~'), true)
+  assert.equal(hasPlainTextMention('    ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('\t```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n    ```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n\t```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\n````\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('````\n@张三 请看下\n````'), true)
+  assert.equal(hasPlainTextMention('````\n```\n@张三 请看下\n````'), true)
+  assert.equal(hasPlainTextMention('```foo@bar.com\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```js foo\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```js`x\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```js\nhello\n```js\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\n@张三\n```\n```\nhello'), true)
+  assert.equal(hasPlainTextMention('- ```\nhello\n```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('```\nhello\r```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('\u00a0```\n@张三 请看下\n```'), true)
+  assert.equal(hasPlainTextMention('\uff40\uff40\uff40\n@张三 请看下\n\uff40\uff40\uff40'), true)
+  assert.equal(hasPlainTextMention('\uff40@张三 请看下\uff40'), true)
+
+  // R2-N1 adversarial cases: unpaired inline backtick runs -> fail-closed (true)
+  assert.equal(hasPlainTextMention('``@张三 请看下`'), true)
+  assert.equal(hasPlainTextMention('`@张三 请看下``'), true)
+  assert.equal(hasPlainTextMention('```@张三 请看下``'), true)
+  assert.equal(hasPlainTextMention('``unclosed `@张三 请看下`'), true)
+  assert.equal(hasPlainTextMention('`@foo` 请 @张三 看下'), true)
+
+  // Integration check: allowlisted bot sending email / valid code @ auto-sends without false pending_confirm
+  const f = fixture(t)
+  f.config.send.bots[1].perHour = 20
+  f.save()
+  f.as(beta)
+  const emailSend = await f.run(message('mail-ok', '反馈请发至 alice@example.com 邮箱'))
+  assert.equal(emailSend.status, 'sent')
+  f.advance(5000)
+  const codeSend = await f.run(message('code-ok', '请检查 `@scope/pkg` 和\n```js\n@Decorator\n```'))
+  assert.equal(codeSend.status, 'sent')
+  f.advance(65_000)
+  const nestedCodeSend = await f.run(message('nested-code-ok', '请检查 ``a`@scope/pkg`b`` 示例'))
+  assert.equal(nestedCodeSend.status, 'sent')
+  f.advance(65_000)
+  // Real plain-text @ STILL requires owner confirmation
+  const realMention = await f.run(message('real-at', '联系 alice@example.com 后 @member 确认'))
+  assert.equal(realMention.status, 'pending_confirm')
+  // B1 / R2-B1 / R2-N1 regressions: malformed fences, parity inversions, and unpaired backticks CANNOT bypass trigger='bots'
+  const blockedPayloads = [
+    ['b1-mixed-fence', '`~`\n@张三 请看下\n`~`'],
+    ['b1-trailing-close', '```\n@张三 请看下\nfoo```'],
+    ['r2-b1-space-bt', ' ```\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-space-tilde', ' ~~~\nhello\n~~~\n@张三 请看下\n~~~'],
+    ['r2-b1-3-4-3', '```\nhello\n````\n```\n@张三 请看下\n```'],
+    ['r2-b1-email-info', '```foo@bar.com\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-4space', '    ```\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-tab', '\t```\nhello\n```\n@张三 请看下\n```'],
+    ['r2-b1-gt3-inner', '````\n```\n@张三 请看下\n````'],
+    ['r2-b1-unclosed-tail', '```\n@张三 请看下\n```\n```\nhello'],
+    ['r2-n1-unpaired', '``@张三 请看下`']
+  ]
+  for (const [key, payload] of blockedPayloads) {
+    const res = await f.run(message(key, payload))
+    assert.equal(res.status, 'pending_confirm', `expected pending_confirm for ${key}`)
+  }
+  assert.equal(f.sent.length, 3)
+  // Mass mention inside code block STILL rejected
+  await assert.rejects(f.run(message('mass-in-code', '```\n@everyone\n```')), InputError)
+})
+
+test('local interactive terminal single-step preview & confirm works for humans and stays blocked for MCP/bots/pipes', async (t) => {
+  const f = fixture(t, 'owner')
+  f.as(null)
+  f.lark.chatInfo = async () => ({ name: 'Demo Group', mode: 'group', p2p: false })
+
+  // 1. Direct confirmTerminal stream check (y -> true, n/empty -> false)
+  const inYes = new PassThrough()
+  const outYes = new PassThrough()
+  let rendered = ''
+  outYes.on('data', (chunk) => { rendered += chunk.toString('utf8') })
+  const yesPromise = confirmTerminal('目标类型：群聊\r\n正文\r\nhello', { input: inYes, output: outYes })
+  inYes.end('y\n')
+  assert.equal(await yesPromise, true)
+  assert.match(rendered, /发送预览[\s\S]*目标类型：群聊[\s\S]*确认发送/)
+
+  const inNo = new PassThrough()
+  const outNo = new PassThrough()
+  const noPromise = confirmTerminal('目标类型：群聊', { input: inNo, output: outNo })
+  inNo.end('\n')
+  assert.equal(await noPromise, false)
+
+  // 2. Interactive human TTY declines -> stays pending_confirm, nothing sent
+  const previews = []
+  f.options.sendOptions.interactive = true
+  f.options.sendOptions.terminalConfirm = async (text) => { previews.push(text); return false }
+  const declined = await f.run(['send', '--chat', 'oc_second', '--format', 'markdown', '--text', '**preview**', '--interactive'])
+  assert.equal(declined.status, 'pending_confirm')
+  assert.equal(f.sent.length, 0)
+  assert.match(previews[0], /目标类型：群聊[\s\S]*oc_second（Demo Group）[\s\S]*Markdown[\s\S]*\*\*preview\*\*/)
+
+  // 3. Interactive human TTY accepts -> delivers in one step
+  f.options.sendOptions.terminalConfirm = async (text) => { previews.push(text); return true }
+  const accepted = await f.run(['send', '--chat', 'oc_second', '--format', 'markdown', '--text', '**confirmed**', '--request-key', 'tty-yes'])
+  assert.equal(accepted.status, 'sent')
+  assert.equal(f.sent.length, 1)
+
+  // 4. --no-interactive opts back into two-step pending_confirm
+  f.advance(5000)
+  const twoStep = await f.run(['send', '--chat', 'oc_second', '--text', 'two-step', '--no-interactive', '--request-key', 'tty-optout'])
+  assert.equal(twoStep.status, 'pending_confirm')
+  assert.equal(f.sent.length, 1)
+
+  // 5. Non-TTY, piped stdin, and bot callers cannot use --interactive
+  f.options.sendOptions.interactive = false
+  await assert.rejects(f.run(['send', '--chat', 'oc_second', '--text', 'no-tty', '--interactive']), /交互终端/)
+  f.options.sendOptions.interactive = true
+  f.as(beta)
+  await assert.rejects(f.run(['send', '--chat', 'oc_second', '--text', 'bot-tty', '--interactive']), /交互终端/)
+  f.as(null)
+  f.options.sendOptions.input = Readable.from([Buffer.from('piped')])
+  await assert.rejects(f.run(['send', '--chat', 'oc_second', '--text-file', '-', '--interactive']), /交互终端/)
 })
