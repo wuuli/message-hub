@@ -7,7 +7,10 @@ import { test } from 'node:test'
 import { channelStore, checkChannels, runChannel } from './channels.mjs'
 import { createBridge, createReceiveStream, createTransport, LarkAgentXError, requestTarget } from './channels/larkagentx/adapter.mjs'
 import { start as startLarkAgentX } from './channels/larkagentx/index.mjs'
-import { channelHealth, createBindings, createReceiver, validBinding } from './channels/larkagentx/receive.mjs'
+import {
+  BIND_FAIL_COOLDOWN_MS, BIND_LONG_COOLDOWN_MS, channelHealth, createBindings, createReceiver,
+  failureCooldown, validBinding
+} from './channels/larkagentx/receive.mjs'
 import { configure, sendingEnabled } from './config.mjs'
 import { createOrcaHistory } from './orca-history.mjs'
 import { openState } from './state.mjs'
@@ -465,14 +468,16 @@ test('larkagentx receive stream emits Wake-Hints, binds watched chats with 24h T
   assert.equal(validBinding(store.get('bindings').oc_watched, current), true)
 
   // N2 regression: failed or expired bindings removed from watched chats are pruned by syncWatched
-  // so doctor health does not stay degraded forever.
+  // so fallback counts recover cleanly.
   store.update('bindings', (all) => ({
     ...all,
-    oc_removed_fail: { failedAt: current },
+    oc_removed_fail: { failedAt: current, reason: 'no_anchor', attempts: 1 },
     oc_removed_expired: { id: '7099', ownerId: 'ou_owner', appId: 'cli_fixture', at: current - 86_400_001 }
   }))
   store.set('connection', { status: 'connected', at: current })
-  assert.equal(channelHealth(store, current, true).ok, false)
+  const partial = channelHealth(store, current, true)
+  assert.equal(partial.ok, true)
+  assert.match(partial.next, /已绑定 1\/4 个监听群，其余 3 个由 60s 轮询兜底/)
   await bindings.syncWatched(['oc_watched', 'oc_sub'])
   assert.equal(store.get('bindings').oc_removed_fail, undefined)
   assert.equal(store.get('bindings').oc_removed_expired, undefined)
@@ -655,4 +660,172 @@ test('larkagentx transport handles empty P2P DM, markdown post backfill, and unk
       in_thread: false, owner_id: 'ou_owner', bots: [], users: []
     }), { status: 'unknown' })
   }
+})
+
+test('larkagentx bindings apply long backoff for empty or repeated mapping failures, clear on chat activity, and keep doctor green when partially bound', async (t) => {
+  let state
+  const root = tempRoot(t, () => state?.close())
+  state = openState(join(root, '.bridge'), true)
+  const store = channelStore(state, 'larkagentx', 'receive')
+  let clock = 1_700_000_000_000
+  const now = () => clock
+  const attempts = new Map()
+  const logs = []
+  let emptyHasMessage = false
+  let bridgeRejectFailChat = true
+
+  const lark = {
+    auth: async () => ({ ownerId: 'ou_owner', appId: 'cli_fixture' }),
+    chatInfo: async (chatId) => ({ name: `Group ${chatId}` }),
+    latestMetadata: async (chatId) => {
+      attempts.set(chatId, (attempts.get(chatId) ?? 0) + 1)
+      if (chatId === 'oc_empty' && !emptyHasMessage) return undefined
+      return { chat_id: chatId, message_position: '10', create_time: String(clock), deleted: false }
+    }
+  }
+  const bridge = {
+    async request(op, payload) {
+      assert.equal(op, 'bind_chat')
+      const id = payload.chat.open_id
+      if (id === 'oc_fail' && bridgeRejectFailChat) throw new LarkAgentXError('mapping', 'mapping failed')
+      return { internal_id: id === 'oc_ok' ? '7001' : id === 'oc_empty' ? '7002' : '7003' }
+    }
+  }
+  const bindings = createBindings({
+    store,
+    lark,
+    bridge,
+    now,
+    createError: (kind, message) => new LarkAgentXError(kind, message)
+  })
+
+  // First sync: oc_empty -> no_anchor (6h backoff), oc_fail -> mapping attempt 1 (5m backoff)
+  await bindings.syncWatched(['oc_empty', 'oc_fail'], (reason) => logs.push(reason))
+  assert.deepEqual(logs, ['mapping', 'mapping'])
+  assert.equal(store.get('bindings').oc_empty.reason, 'no_anchor')
+  assert.equal(failureCooldown(store.get('bindings').oc_empty), BIND_LONG_COOLDOWN_MS)
+  assert.equal(store.get('bindings').oc_fail.reason, 'mapping')
+  assert.equal(store.get('bindings').oc_fail.attempts, 1)
+  assert.equal(failureCooldown(store.get('bindings').oc_fail), BIND_FAIL_COOLDOWN_MS)
+
+  // When watched > 0 and bound === 0, channelHealth must report ok=false
+  store.set('connection', { status: 'connected', at: clock })
+  const zeroBound = channelHealth(store, clock, true)
+  assert.equal(zeroBound.ok, false)
+  assert.match(zeroBound.next, /已绑定 0\/2 个监听群，其余 2 个由 60s 轮询兜底/)
+
+  // After 5 minutes: oc_empty stays backed off (no retry), oc_fail retries once and escalates to 6h backoff
+  clock += BIND_FAIL_COOLDOWN_MS
+  await bindings.syncWatched(['oc_empty', 'oc_fail'], (reason) => logs.push(reason))
+  assert.equal(attempts.get('oc_empty'), 1)
+  assert.equal(attempts.get('oc_fail'), 2)
+  assert.equal(store.get('bindings').oc_fail.attempts, 2)
+  assert.equal(failureCooldown(store.get('bindings').oc_fail), BIND_LONG_COOLDOWN_MS)
+
+  // After another 10 minutes: neither oc_empty nor oc_fail is retried
+  clock += 10 * 60_000
+  await bindings.syncWatched(['oc_empty', 'oc_fail'], (reason) => logs.push(reason))
+  assert.equal(attempts.get('oc_empty'), 1)
+  assert.equal(attempts.get('oc_fail'), 2)
+
+  // Adding one bound chat (oc_ok): channelHealth reports ok=true with fallback summary (1/3 bound, 2 fallback)
+  await bindings.syncWatched(['oc_ok', 'oc_empty', 'oc_fail'], (reason) => logs.push(reason))
+  store.set('connection', { status: 'connected', at: clock })
+  const partialHealth = channelHealth(store, clock, true)
+  assert.equal(partialHealth.ok, true)
+  assert.match(partialHealth.next, /已绑定 1\/3 个监听群，其余 2 个由 60s 轮询兜底/)
+
+  // Exceeding 3 misses in 24h still forces ok=false even when bound > 0
+  store.set('misses', [clock - 4000, clock - 3000, clock - 2000, clock - 1000])
+  assert.equal(channelHealth(store, clock, true).ok, false)
+  store.set('misses', [])
+
+  // clearFailed is a no-op for valid bindings, and immediately clears backed-off chats on new activity
+  assert.equal(bindings.clearFailed('oc_ok'), false)
+  assert.equal(bindings.clearFailed('oc_empty'), true)
+  assert.equal(bindings.clearFailed('oc_empty'), false)
+  emptyHasMessage = true
+  await bindings.syncWatched(['oc_ok', 'oc_empty', 'oc_fail'], (reason) => logs.push(reason))
+  assert.equal(validBinding(store.get('bindings').oc_empty, clock), true)
+  assert.equal(attempts.get('oc_empty'), 2)
+
+  // After 6 hours: oc_fail retries and binds cleanly once the mapping issue resolves
+  clock += BIND_LONG_COOLDOWN_MS
+  bridgeRejectFailChat = false
+  await bindings.syncWatched(['oc_ok', 'oc_empty', 'oc_fail'], (reason) => logs.push(reason))
+  assert.equal(validBinding(store.get('bindings').oc_fail, clock), true)
+  store.set('connection', { status: 'connected', at: clock })
+  const fullHealth = channelHealth(store, clock, true)
+  assert.equal(fullHealth.ok, true)
+  assert.match(fullHealth.next, /有效群绑定 3 个，待重新绑定 0 个/)
+})
+
+test('larkagentx start re-binds a backed-off chat immediately when observeChatActivity fires', async (t) => {
+  let state
+  let runPromise
+  const controller = new AbortController()
+  const root = tempRoot(t, async () => {
+    controller.abort()
+    await runPromise?.catch(() => {})
+    state?.close()
+  })
+  state = openState(join(root, '.bridge'), true)
+  const store = channelStore(state, 'larkagentx', 'receive')
+  let clock = 1_700_000_000_000
+  const now = () => clock
+  let chatHasMessage = false
+  let activityObserver = null
+  const logs = []
+
+  const lark = {
+    auth: async () => ({ ownerId: 'ou_owner', appId: 'cli_fixture' }),
+    chatInfo: async () => ({ name: 'Quiet Group' }),
+    latestMetadata: async () => (chatHasMessage
+      ? { chat_id: 'oc_quiet', message_position: '1', create_time: String(clock), deleted: false }
+      : undefined)
+  }
+
+  const spawnProcess = () => makeFakeChild((req, io) => {
+    if (req.op === 'listen') {
+      io.emit({ event: 'connected', user_id: '90001', region: 'cn' })
+      controller.signal.addEventListener('abort', () => io.close(0), { once: true })
+      return
+    }
+    if (req.op === 'bind_chat') {
+      io.emit({ ok: true, result: { internal_id: '7100' } })
+      io.close(0)
+    }
+  })
+
+  runPromise = runChannel(
+    { name: 'larkagentx', plugin: { start: (ctx) => startLarkAgentX({ ...ctx, spawnProcess, now }) }, options: { receive: true, ...options } },
+    {
+      state,
+      signal: controller.signal,
+      lark,
+      log: (line) => logs.push(line),
+      watchChats: ['oc_quiet'],
+      hint: () => {},
+      notify: async () => {},
+      observeChatActivity: (fn) => { activityObserver = fn }
+    }
+  )
+
+  for (let i = 0; i < 40 && !store.get('bindings')?.oc_quiet; i++) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.equal(store.get('bindings').oc_quiet.reason, 'no_anchor')
+  assert.ok(logs.some((line) => line.includes('larkagentx 通道异常（mapping）')))
+  assert.equal(logs.some((line) => line.includes('protocol')), false)
+
+  // Polling discovers a message in oc_quiet -> activity observer clears backoff and immediately binds
+  chatHasMessage = true
+  activityObserver('oc_quiet')
+  for (let i = 0; i < 40 && !validBinding(store.get('bindings')?.oc_quiet, clock); i++) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.equal(store.get('bindings').oc_quiet.id, '7100')
+
+  controller.abort()
+  await runPromise
 })

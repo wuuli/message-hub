@@ -35,7 +35,7 @@ const P2P_CHAT_LIST_FIELDS = `{
   })
 }`
 const MESSAGE_FIELDS = `{
-  message_id, chat_id, thread_id, root_id, parent_id, create_time, deleted,
+  message_id, chat_id, thread_id, root_id, parent_id, create_time, deleted, msg_type,
   message_position, thread_message_position,
   sender: (.sender | {id, sender_type}),
   mentions: [(.mentions // [])[] | {id}]
@@ -563,11 +563,16 @@ export function createLark({ entry, profile, signal, invoke = execute, now = Dat
     async latestMetadata(chatId) {
       if (!isChatId(chatId)) throw new LarkError('飞书群聊编号无效。', 'invalid')
       const reply = await api('message.latest', 'GET', MESSAGES_PATH, {
-        params: { container_id_type: 'chat', container_id: chatId, page_size: '1',
+        params: { container_id_type: 'chat', container_id: chatId, page_size: '20',
           sort_type: 'ByCreateTimeDesc', only_thread_root_messages: 'false' },
         jq: LIST_FIELDS
       })
-      return readItems(reply, identity)[0]
+      const validAnchor = (item) => /^\d{1,16}$/.test(String(item?.message_position)) && Number(item.message_position) > 0
+      const items = readItems(reply, identity).filter((item) => item && !item.deleted)
+      return items.find((item) => validAnchor(item) && item.msg_type !== 'system')
+        ?? items.find((item) => validAnchor(item))
+        ?? items.find((item) => item.msg_type !== 'system')
+        ?? items[0]
     },
     chatBots: (chatId) => chatMembers(chatId, 'bot'),
     chatUsers: (chatId) => chatMembers(chatId, 'user'),

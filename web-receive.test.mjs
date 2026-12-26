@@ -26,12 +26,58 @@ test('web bind accepts chat links and reads only the latest official metadata', 
   assert.throws(() => readArgs(['web', 'bind', 'invalid']))
   const lark = createLark({ signal: new AbortController().signal, invoke: async (_, args) => {
     const params = JSON.parse(args[args.indexOf('--params') + 1])
-    assert.equal(params.page_size, '1')
+    assert.equal(params.page_size, '20')
     assert.equal(params.sort_type, 'ByCreateTimeDesc')
     assert.doesNotMatch(args.at(-1), /content/)
     return { code: 0, stdout: JSON.stringify({ ok: true, identity: 'user', data: { items: [latest] } }) }
   } })
   assert.deepEqual(await lark.latestMetadata(chatId), latest)
+
+  const filteredLark = createLark({ signal: new AbortController().signal, invoke: async () => ({
+    code: 0,
+    stdout: JSON.stringify({
+      ok: true,
+      identity: 'user',
+      data: {
+        items: [
+          { chat_id: chatId, message_position: '21', create_time: String(time + 4000), deleted: true, msg_type: 'text' },
+          { chat_id: chatId, message_position: '-3', create_time: String(time + 3000), deleted: false, msg_type: 'text' },
+          { chat_id: chatId, message_position: '20', create_time: String(time + 2000), deleted: false, msg_type: 'system' },
+          { chat_id: chatId, message_position: '19', create_time: String(time + 1000), deleted: false, msg_type: 'text' }
+        ]
+      }
+    })
+  }) })
+  assert.equal((await filteredLark.latestMetadata(chatId)).message_position, '19')
+
+  const systemOnlyLark = createLark({ signal: new AbortController().signal, invoke: async () => ({
+    code: 0,
+    stdout: JSON.stringify({
+      ok: true,
+      identity: 'user',
+      data: {
+        items: [
+          { chat_id: chatId, message_position: '22', create_time: String(time + 5000), deleted: true, msg_type: 'system' },
+          { chat_id: chatId, message_position: '20', create_time: String(time + 2000), deleted: false, msg_type: 'system' }
+        ]
+      }
+    })
+  }) })
+  assert.equal((await systemOnlyLark.latestMetadata(chatId)).message_position, '20')
+
+  const deletedOnlyLark = createLark({ signal: new AbortController().signal, invoke: async () => ({
+    code: 0,
+    stdout: JSON.stringify({
+      ok: true,
+      identity: 'user',
+      data: {
+        items: [
+          { chat_id: chatId, message_position: '22', create_time: String(time + 5000), deleted: true, msg_type: 'text' }
+        ]
+      }
+    })
+  }) })
+  assert.equal(await deletedOnlyLark.latestMetadata(chatId), undefined)
 })
 
 test('bindings need one matching position and exact milliseconds, current account and complete search', async () => {

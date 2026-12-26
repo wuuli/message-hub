@@ -390,12 +390,16 @@ async function main(argv, signal) {
       return { ...route, waker }
     }) : []
     let observeMention
+    let observeChatActivity
     const deliverWaiters = new Map()
     const verifyWaiters = new Map()
     checker = createChecker({
       lark, source, state, routes, signal: runSignal, log, since, pageLimit: command === '--once' ? 3 : 1,
       onMention(chatId, time) {
         try { observeMention?.(chatId, time) } catch { log('网页漏推统计暂不可用。') }
+      },
+      onChatActivity(chatId) {
+        try { observeChatActivity?.(chatId) } catch {}
       },
       onDeliveryReady: (name) => deliverWaiters.get(name)?.wake(),
       onVerifyReady: (name) => verifyWaiters.get(name)?.wake(),
@@ -562,7 +566,8 @@ async function main(argv, signal) {
     }
     const loops = [poll(), ...active.map((entry) => runChannel(entry, {
       root, signal: runSignal, state, lark, log, hint: wakePoll.hint, notify, watchChats: config.watchChats,
-      observeMentions(listener) { observeMention = listener }
+      observeMentions(listener) { observeMention = listener },
+      observeChatActivity(listener) { observeChatActivity = listener }
     })), ...routes.map(deliver), ...routes.filter(({ automationId, orca }) => automationId || orca).map(verify),
       ...(checker.listen ? [checker.listen()] : writable
         ? [

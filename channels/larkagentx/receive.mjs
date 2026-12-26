@@ -2,6 +2,7 @@ import { isChatId, isOpenId } from '../../lark.mjs'
 
 export const BINDING_TTL_MS = 86_400_000
 export const BIND_FAIL_COOLDOWN_MS = 5 * 60_000
+export const BIND_LONG_COOLDOWN_MS = 6 * 60 * 60_000
 
 export const internalId = (id) => typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id)
 
@@ -9,12 +10,23 @@ export const validBinding = (row, time) => Boolean(
   row && internalId(row.id) && Number.isFinite(row.at) && time >= row.at && time - row.at < BINDING_TTL_MS
 )
 
+export function failureCooldown(row) {
+  if (!row || row.id) return 0
+  if (row.reason === 'no_anchor' || (Number.isFinite(row.attempts) && row.attempts >= 2)) {
+    return BIND_LONG_COOLDOWN_MS
+  }
+  return BIND_FAIL_COOLDOWN_MS
+}
+
 function makeError(createError, kind, message = kind) {
   if (typeof createError === 'function') return createError(kind, message)
   return Object.assign(new Error(message), { kind })
 }
 
 export function reference(message, chatId, createError) {
+  if (!message) {
+    throw Object.assign(makeError(createError, 'mapping', '群内暂无可用消息锚点。'), { detail: 'no_anchor' })
+  }
   const position = Number(message?.message_position)
   const time = Number(message?.create_time)
   if (message?.chat_id !== chatId || message.deleted || !/^\d{1,16}$/.test(String(message.message_position)) ||
@@ -66,8 +78,9 @@ export function createBindings({ store, lark, bridge, now = Date.now, createErro
     try {
       return await bind(chatId, row)
     } catch (error) {
+      const reason = error?.detail === 'no_anchor' ? 'no_anchor' : (error?.kind ?? 'mapping')
       store.update('bindings', (all) =>
-        all?.[chatId]?.at === row.at ? { ...all, [chatId]: { failedAt: now() } } : all
+        all?.[chatId]?.at === row.at ? { ...all, [chatId]: { failedAt: now(), reason, attempts: 1 } } : all
       )
       throw error
     }
@@ -101,21 +114,38 @@ export function createBindings({ store, lark, bridge, now = Date.now, createErro
     for (const chatId of active) {
       const row = current[chatId]
       if (validBinding(row, time)) continue
-      if (!row?.id && Number.isFinite(row?.failedAt) && time - row.failedAt < BIND_FAIL_COOLDOWN_MS) continue
+      if (!row?.id && Number.isFinite(row?.failedAt) && time - row.failedAt < failureCooldown(row)) continue
       try {
         if (row?.id) await verify(chatId, row)
         else await bind(chatId)
       } catch (error) {
         if (error?.kind === 'auth' || error?.kind === 'rate' || error?.kind === 'identity') throw error
+        const reason = error?.detail === 'no_anchor' ? 'no_anchor' : (error?.kind ?? 'mapping')
+        const attempts = (!row?.id && Number.isFinite(row?.attempts) ? row.attempts : 0) + 1
         store.update('bindings', (all) =>
-          validBinding(all?.[chatId], now()) ? all : { ...all, [chatId]: { failedAt: now() } }
+          validBinding(all?.[chatId], now()) ? all : { ...all, [chatId]: { failedAt: now(), reason, attempts } }
         )
         log?.(error?.kind ?? 'mapping')
       }
     }
   }
 
-  return { bind, verify, verifyNext, syncWatched }
+  function clearFailed(chatId) {
+    if (!isChatId(chatId)) return false
+    const row = rows()[chatId]
+    if (!row || row.id) return false
+    let cleared = false
+    store.update('bindings', (all) => {
+      if (!all?.[chatId] || all[chatId].id) return all
+      const next = { ...all }
+      delete next[chatId]
+      cleared = true
+      return next
+    })
+    return cleared
+  }
+
+  return { bind, verify, verifyNext, syncWatched, clearFailed }
 }
 
 export function createReceiver({ store, userId, watched, hint, now = Date.now }) {
@@ -179,8 +209,9 @@ export function channelHealth(store, time, receive) {
   const last = store?.get('lastPush')
   const misses = (store?.get('misses') ?? []).filter((at) => at > time - BINDING_TTL_MS).length
   const allBindings = Object.values(store?.get('bindings') ?? {})
+  const total = allBindings.length
   const bound = allBindings.filter((row) => validBinding(row, time)).length
-  const stale = allBindings.filter((row) => !validBinding(row, time)).length
+  const stale = total - bound
   const connected = connection?.status === 'connected' && time - connection.at < 90_000
   const reason = KNOWN_REASONS.has(breaker?.reason) ? breaker.reason : 'breaker'
 
@@ -197,17 +228,21 @@ export function channelHealth(store, time, receive) {
     ok = false
   } else if (connected) {
     status = '已连接（早醒轮询就绪）'
-    ok = misses <= 3 && stale === 0
+    ok = misses <= 3 && (total === 0 || bound > 0)
   } else {
     status = '未连接（已回退常规轮询）'
     ok = false
   }
+
+  const bindingSummary = stale === 0
+    ? `有效群绑定 ${bound} 个，待重新绑定 0 个`
+    : `已绑定 ${bound}/${total} 个监听群，其余 ${stale} 个由 60s 轮询兜底`
 
   return {
     id: 'larkagentx_channel',
     item: 'LarkAgentX 入站接收',
     severity: 'warning',
     ok,
-    next: `${status}。最近推送 ${last ? new Date(last).toISOString() : '暂无'}，有效群绑定 ${bound} 个，待重新绑定 ${stale} 个，24 小时漏推 ${misses} 条。`
+    next: `${status}。最近推送 ${last ? new Date(last).toISOString() : '暂无'}，${bindingSummary}，24 小时漏推 ${misses} 条。`
   }
 }

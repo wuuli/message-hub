@@ -59,7 +59,7 @@ export async function bindChat(chatId, { root, options, signal, lark, now = Date
 
 export async function start(context) {
   const {
-    options, signal, kv, watched, watchedChats, observeMentions, lark, hint, notify, log,
+    options, signal, kv, watched, watchedChats, observeMentions, observeChatActivity, lark, hint, notify, log,
     now = Date.now, pause = sleep, spawnProcess,
     heartbeatMs = HEARTBEAT_MS, syncIntervalMs = SYNC_INTERVAL_MS
   } = context
@@ -141,6 +141,9 @@ export async function start(context) {
           markConnected()
           receiver = createReceiver({ store, userId, watched, hint, now })
           observeMentions?.(receiver.mention)
+          observeChatActivity?.((chatId) => {
+            if (!scoped.aborted && bindings.clearFailed(chatId)) runSync()
+          })
           clearInterval(heartbeatTimer)
           clearInterval(syncTimer)
           heartbeatTimer = setInterval(() => {
